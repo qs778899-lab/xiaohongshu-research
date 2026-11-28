@@ -374,6 +374,78 @@ class AutomationUpgradesTests(unittest.TestCase):
         self.assertEqual(snap['sortVerification']['filters']['noteType']['label'], '图文')
         self.assertEqual(snap['sortVerification']['filters']['timeWindow']['label'], '半年内')
 
+    def test_search_round_robin_and_max_pages_per_search(self):
+        import xhs_batch as batch
+        src = self.root / 'rr-src.json'
+        src.write_text('{}', encoding='utf-8')
+        mf = self.root / 'rr-manifest.json'
+        mf.write_text(json.dumps({'units': [
+            {'stage': 'search', 'target': q, 'sort': 'general', 'priority': 10, 'sources': [str(src)], 'next': 'rr'}
+            for q in ('query_alpha', 'query_beta', 'query_gamma')
+        ]}), encoding='utf-8')
+        t1, t2, t3 = native.import_manifest(self.project, mf)['task_ids']
+        tasks = [self.project.task(t) for t in (t1, t2, t3)]
+        explicit = [t1, t2, t3]
+        counts = {}
+        picked = []
+        for _ in range(6):
+            eligible = [t for t in tasks if counts.get(t['id'], 0) < 2]
+            chosen = batch.select_ready(
+                eligible, {}, explicit,
+                search_round_robin=True, search_task_counts=counts,
+            )
+            picked.append(chosen['id'])
+            counts[chosen['id']] = counts.get(chosen['id'], 0) + 1
+        self.assertEqual(picked, [t1, t2, t3, t1, t2, t3])
+        eligible_after = [t for t in tasks if counts.get(t['id'], 0) < 2]
+        self.assertEqual(eligible_after, [])
+
+    def test_access_stop_diagnostic_persisted_fail_closed(self):
+        exc = bridge.BridgeError('ACCESS_STOP', detail={'stopKind': 'captcha_path', 'pathname': '/website-login/captcha'})
+        bridge.save_failure(self.project.path, 'alpha', self.binding, exc, keys=[])
+        diag = json.loads((self.project.path / 'bridge' / 'last-access-stop.json').read_text(encoding='utf-8'))
+        self.assertEqual(diag['code'], 'ACCESS_STOP')
+        self.assertEqual(diag['detail']['stopKind'], 'captcha_path')
+        self.assertEqual(diag['detail']['pathname'], '/website-login/captcha')
+        reloaded = bridge.load_binding(self.project.path, 'alpha')
+        self.assertEqual(reloaded['state'], 'blocked')
+        self.assertEqual(reloaded['last_error']['detail']['stopKind'], 'captcha_path')
+
+    def test_pipeline_export_includes_author_profile_and_body_publish_date(self):
+        uid = '6' * 24
+        note_id = '7' * 24
+        src = self.root / 'exp-src.json'
+        src.write_text('{}', encoding='utf-8')
+        mf = self.root / 'exp-manifest.json'
+        mf.write_text(json.dumps({'units': [
+            {'stage': 'author', 'target': uid, 'priority': 5, 'sources': [str(src)], 'next': 'read'},
+            {'stage': 'body', 'target': note_id, 'priority': 5, 'sources': [str(src)], 'next': 'read'},
+        ]}), encoding='utf-8')
+        t_author, t_body = native.import_manifest(self.project, mf)['task_ids']
+        bridge.store_capture(self.project, self.project.task(t_author), {
+            'url': f'https://www.xiaohongshu.com/user/profile/{uid}',
+            'uid': OWN_UID, 'stage': 'author',
+            'cards': [{'url': f'https://www.xiaohongshu.com/user/profile/{uid}/{note_id}', 'text': 'Synthetic Note'}],
+            'profile': {'name': 'Synthetic Student', 'bio': 'Stomatology PhD', 'tags': ['Example U']},
+            'selected': [], 'explicitEnd': True,
+            'position': {'scrollTop': 0, 'scrollHeight': 500, 'viewportHeight': 500,
+                         'firstNoteId': note_id, 'lastNoteId': note_id, 'uniqueNoteCount': 1},
+        })
+        bridge.store_capture(self.project, self.project.task(t_body), {
+            'url': f'https://www.xiaohongshu.com/explore/{note_id}',
+            'uid': OWN_UID, 'stage': 'body',
+            'title': 'Synthetic Note', 'body': 'Synthetic content', 'publishDate': '2026-04-01 上海',
+            'authors': [{'name': 'Synthetic Student', 'url': f'https://www.xiaohongshu.com/user/profile/{uid}'}],
+            'media': [], 'selected': [], 'explicitEnd': True,
+        })
+        out_path = self.project.path / 'gemini' / 'export-test.json'
+        res = pipeline.export_review_batch(self.project.path, out_path, limit=10, include_media=False)
+        self.assertEqual(res['task_count'], 2)
+        batch_data = json.loads(out_path.read_text(encoding='utf-8'))
+        by_stage = {t['stage']: t for t in batch_data['tasks']}
+        self.assertEqual(by_stage['author']['profile']['bio'], 'Stomatology PhD')
+        self.assertEqual(by_stage['body']['body_snapshot']['publishDate'], '2026-04-01 上海')
+
 
 if __name__ == '__main__':
     unittest.main()

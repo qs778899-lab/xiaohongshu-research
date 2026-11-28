@@ -65,9 +65,16 @@ export GEMINI_API_KEY="your-api-key"
 
 常用可选开关：
 - `--round ROUND_ID`：限定固定轮次范围，严格禁止自动扩新查询词（新词仅记入 `gemini/discoveries.json` 供下轮评估）。
+- `--task-list TASKS.json`：限定本次只采集显式清单内的任务 ID。
+- `--search-round-robin --max-pages-per-search N`：在单次长驻驱动进程内跨多组关键词公平轮转（如每词采 1 屏即切换下一词），避免单个关键词独占连续多屏预算或外层脚本重复启停子进程（`xhs_batch.py work` 同步支持）。
 - `--auto-expand-queries --max-expanded-queries 5`：仅在非固定轮次的开放深查下启用，自动把高频新发现查询词按上限加入三排序搜索队列。
 - `--include-media`：同步对已捕获的轮播图 PNG 发起 Gemini Vision 逐张审读（仅当前台满足视觉守卫时采集截图；遇后台不可见保留缺口，不阻断文字流）。
 - `--mode review-only`：完全离线，不连接 Chrome，仅用 Gemini 并发消化积压的未审快照和图片。
+
+快照增强与只读诊断：
+- `author` 阶段自动同步提取已渲染的公开主页信息 `profile`（昵称、公开简介、标签与互动计数），随 `export-review-batch` 一并导出，减少单独补读简介的往返请求。
+- `body` 阶段自动提取正文页可见发布／编辑日期字段 `publishDate`，避免人工逐条补查或根据笔记 ID 推算日期。
+- 触发 `ACCESS_STOP` 时，在保持共享 `STOP.json` 严格熔断不变的前提下，额外将无凭据的结构化触发类型（`captcha_path` / `login_path` / `error_code_param` / `restricted_dialog` 与 `pathname`）写入项目 `bridge/last-access-stop.json`，便于事后分流排障。
 
 ## 运行模式 2：`agent-hybrid`（零额外 API Key + Antigravity `run_workflow`）
 

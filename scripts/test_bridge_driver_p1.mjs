@@ -241,4 +241,113 @@ function makeEl(extra = {}) {
   assert.equal(advanceDom({stage: 'search', timeWindow: 'unknown_window'}).error, 'SORT_CONTROL_UNAVAILABLE');
 }
 
-console.log('PASS: P1 driver tests (card titles, empty author profile, ai_search, videoStreams, filter slicing)');
+// 6. Author public profile bio/tags extraction (non-empty profile).
+{
+  const targetUid = '3'.repeat(24);
+  const noteId6 = '4'.repeat(24);
+  const scroller = makeEl({style: {display: 'block', visibility: 'visible', opacity: '1', overflowY: 'auto'}});
+  const scope = makeEl({parentElement: scroller});
+  const profileNode = makeEl({
+    querySelector(sel) {
+      if (sel.includes('.user-name')) return makeEl({innerText: 'Synthetic Scholar'});
+      if (sel.includes('.user-desc')) return makeEl({innerText: 'PhD candidate in synthetic research'});
+      if (sel.includes('.user-redId')) return makeEl({innerText: '小红书号：99887766'});
+      if (sel.includes('.user-IP')) return makeEl({innerText: 'IP属地：上海'});
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('.user-tags')) return [
+        makeEl({innerText: '示例大学'}),
+        makeEl({innerText: '25岁'}),
+      ];
+      if (sel.includes('.user-interactions')) return [
+        makeEl({innerText: '120 粉丝'}),
+      ];
+      return [];
+    },
+  });
+  const cardLink = makeEl({
+    href: `https://www.xiaohongshu.com/user/profile/${targetUid}/${noteId6}`,
+    className: 'title',
+    innerText: 'Synthetic study note',
+  });
+  scope.querySelectorAll = sel => (sel === 'a[href]' ? [cardLink] : []);
+  const me = makeEl({innerText: '我', href: `https://www.xiaohongshu.com/user/profile/${uid}`});
+  const document = {
+    hidden: true,
+    scrollingElement: scroller,
+    body: scroller,
+    querySelector: sel => (sel.includes('.user-info') ? profileNode : null),
+    querySelectorAll(sel) {
+      if (sel === 'a[href*="/user/profile/"]') return [me];
+      if (sel === '.feeds-container,.search-result-container') return [scope];
+      return [];
+    },
+  };
+  const ctx = {URL, document, location: {href: `https://www.xiaohongshu.com/user/profile/${targetUid}`},
+    window: {innerWidth: 1280, innerHeight: 800}, getComputedStyle: n => n.style};
+  vm.createContext(ctx);
+  vm.runInContext(`const selectResults=${selectResults.toString()};globalThis.inspect=${inspectDom.toString()};`, ctx);
+  const out = ctx.inspect({uid, stage: 'author', expectedPath: `/user/profile/${targetUid}`, backgroundText: true});
+  assert.equal(out.error, undefined);
+  assert.equal(out.profile.name, 'Synthetic Scholar');
+  assert.equal(out.profile.bio, 'PhD candidate in synthetic research');
+  assert.equal(out.profile.ipLocation, 'IP属地：上海');
+  assert.deepEqual([...out.profile.tags], ['示例大学', '25岁']);
+  assert.deepEqual([...out.profile.interactions], ['120 粉丝']);
+}
+
+// 7. Body publishDate extraction & structured non-sensitive ACCESS_STOP diagnostics.
+{
+  const noteId7 = '6'.repeat(24);
+  const me = makeEl({innerText: '我', href: `https://www.xiaohongshu.com/user/profile/${uid}`});
+  const detail = makeEl({
+    querySelector(sel) {
+      if (sel.includes('#detail-title')) return makeEl({innerText: 'Synthetic Note'});
+      if (sel.includes('#detail-desc')) return makeEl({innerText: 'Synthetic Body'});
+      if (sel.includes('.bottom-container .date')) return makeEl({innerText: '编辑于 2026-03-14 上海'});
+      return null;
+    },
+  });
+  const docBody = {
+    hidden: true,
+    querySelector: sel => (sel.includes('.note-detail-container') ? detail : null),
+    querySelectorAll: sel => (sel === 'a[href*="/user/profile/"]' ? [me] : []),
+  };
+  const ctxBody = {URL, document: docBody, location: {href: `https://www.xiaohongshu.com/explore/${noteId7}`},
+    window: {innerWidth: 1280, innerHeight: 800}, getComputedStyle: n => n.style};
+  vm.createContext(ctxBody);
+  vm.runInContext(`const selectResults=${selectResults.toString()};globalThis.inspect=${inspectDom.toString()};`, ctxBody);
+  const out = ctxBody.inspect({uid, stage: 'body', expectedPath: `/explore/${noteId7}`, backgroundText: true});
+  assert.equal(out.error, undefined);
+  assert.equal(out.publishDate, '编辑于 2026-03-14 上海');
+
+  // Captcha URL stopDetail (query secrets stripped)
+  const ctxCap = {URL, document: docBody, location: {href: 'https://www.xiaohongshu.com/website-login/captcha?verifyUuid=secret_should_not_appear'},
+    window: {innerWidth: 1280, innerHeight: 800}, getComputedStyle: n => n.style};
+  vm.createContext(ctxCap);
+  vm.runInContext(`const selectResults=${selectResults.toString()};globalThis.inspect=${inspectDom.toString()};`, ctxCap);
+  const capOut = ctxCap.inspect({uid, stage: 'search', backgroundText: true});
+  assert.equal(capOut.error, 'ACCESS_STOP');
+  assert.deepEqual({...capOut.stopDetail}, {stopKind: 'captcha_path', pathname: '/website-login/captcha'});
+
+  // Dialog-based stopDetail
+  const docDlg = {
+    hidden: true,
+    querySelector: sel => (sel.includes('.note-detail-container') ? detail : null),
+    querySelectorAll(sel) {
+      if (sel === 'a[href*="/user/profile/"]') return [me];
+      if (sel.includes('.captcha-container')) return [makeEl({innerText: '请完成安全验证后继续'})];
+      return [];
+    },
+  };
+  const ctxDlg = {URL, document: docDlg, location: {href: `https://www.xiaohongshu.com/explore/${noteId7}`},
+    window: {innerWidth: 1280, innerHeight: 800}, getComputedStyle: n => n.style};
+  vm.createContext(ctxDlg);
+  vm.runInContext(`const selectResults=${selectResults.toString()};globalThis.inspect=${inspectDom.toString()};`, ctxDlg);
+  const dlgOut = ctxDlg.inspect({uid, stage: 'body', backgroundText: true});
+  assert.equal(dlgOut.error, 'ACCESS_STOP');
+  assert.deepEqual({...dlgOut.stopDetail}, {stopKind: 'restricted_dialog', pathname: `/explore/${noteId7}`, dialogHint: '验证'});
+}
+
+console.log('PASS: P1 driver tests (card titles, empty author profile, ai_search, videoStreams, filter slicing, profile bio, publishDate, ACCESS_STOP diagnostics)');

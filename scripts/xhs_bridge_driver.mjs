@@ -16,12 +16,24 @@ export function requireScrollDiagnosticTarget(cfg) {
 export function publicUrl(value) {
   const u = new URL(value);
   if (u.origin==='https://www.xiaohongshu.com' &&
-      (u.pathname.startsWith('/website-login/') || /^\/login\/?$/.test(u.pathname) || u.searchParams.has('error_code')))
-    throw new Error('ACCESS_STOP');
+      (u.pathname.startsWith('/website-login/') || /^\/login\/?$/.test(u.pathname) || u.searchParams.has('error_code'))) {
+    const err = new Error('ACCESS_STOP');
+    const ec = u.searchParams.get('error_code');
+    const stopKind = u.pathname === '/website-login/captcha' ? 'captcha_path'
+      : (u.pathname.startsWith('/website-login/') || /^\/login\/?$/.test(u.pathname)) ? 'login_path'
+      : 'error_code_param';
+    err.stopDetail = {stopKind, pathname: u.pathname, ...(ec ? {errorCode: String(ec).slice(0, 32)} : {})};
+    throw err;
+  }
   if (u.protocol !== 'https:' || u.hostname !== 'www.xiaohongshu.com' || u.port || u.username || u.password ||
       !/^\/(?:explore|search_result)(?:\/[a-f0-9]{24})?\/?$|^\/search_result_ai\/?$|^\/user\/profile\/[a-f0-9]{24}(?:\/[a-f0-9]{24})?\/?$/.test(u.pathname))
     throw new Error('SCOPE_CHANGED');
-  if (u.searchParams.has('error_code')) throw new Error('ACCESS_STOP');
+  if (u.searchParams.has('error_code')) {
+    const err = new Error('ACCESS_STOP');
+    const ec = u.searchParams.get('error_code');
+    err.stopDetail = {stopKind: 'error_code_param', pathname: u.pathname, ...(ec ? {errorCode: String(ec).slice(0, 32)} : {})};
+    throw err;
+  }
   if (/^\/search_result_ai\/?$/.test(u.pathname) &&
       (u.searchParams.getAll('keyword').length!==1 || !u.searchParams.get('keyword')?.trim()))
     throw new Error('SCOPE_CHANGED');
@@ -347,13 +359,22 @@ function domSource(fn) {
 // Serialized only into a pre-validated public XHS tab. Check again to close navigation races.
 export function inspectDom(opts) {
   const u = new URL(location.href);
+  const accessStop = (stopKind, extra={}) => ({error:'ACCESS_STOP', stopDetail:{stopKind, pathname:u.pathname, ...extra}});
   if (u.origin==='https://www.xiaohongshu.com' &&
-      (u.pathname.startsWith('/website-login/') || /^\/login\/?$/.test(u.pathname) || u.searchParams.has('error_code')))
-    return {error:'ACCESS_STOP'};
+      (u.pathname.startsWith('/website-login/') || /^\/login\/?$/.test(u.pathname) || u.searchParams.has('error_code'))) {
+    const ec = u.searchParams.get('error_code');
+    const stopKind = u.pathname === '/website-login/captcha' ? 'captcha_path'
+      : (u.pathname.startsWith('/website-login/') || /^\/login\/?$/.test(u.pathname)) ? 'login_path'
+      : 'error_code_param';
+    return accessStop(stopKind, ec ? {errorCode: String(ec).slice(0, 32)} : {});
+  }
   if (u.origin !== 'https://www.xiaohongshu.com' ||
       !/^\/(?:explore|search_result)(?:\/[a-f0-9]{24})?\/?$|^\/search_result_ai\/?$|^\/user\/profile\/[a-f0-9]{24}(?:\/[a-f0-9]{24})?\/?$/.test(u.pathname))
     return {error:'SCOPE_CHANGED'};
-  if (u.searchParams.has('error_code')) return {error:'ACCESS_STOP'};
+  if (u.searchParams.has('error_code')) {
+    const ec = u.searchParams.get('error_code');
+    return accessStop('error_code_param', ec ? {errorCode: String(ec).slice(0, 32)} : {});
+  }
   if (/^\/search_result_ai\/?$/.test(u.pathname) &&
       (u.searchParams.getAll('keyword').length!==1 || !u.searchParams.get('keyword')?.trim()))
     return {error:'SCOPE_CHANGED'};
@@ -362,15 +383,40 @@ export function inspectDom(opts) {
   const me = [...document.querySelectorAll('a[href*="/user/profile/"]')]
     .find(e => text(e) === '我');
   const uid = me?.href?.match(/\/user\/profile\/([a-f0-9]{24})/)?.[1];
-  const restricted = [...document.querySelectorAll('.login-container,.login-modal,.captcha-container,[role="dialog"]')]
-    .some(e => visible(e) && /登录|验证|访问限制|请求太频繁/.test(text(e)));
-  if (restricted) return {error:'ACCESS_STOP'};
+  let restrictedHint = '';
+  for (const el of document.querySelectorAll('.login-container,.login-modal,.captcha-container,[role="dialog"]')) {
+    if (!visible(el)) continue;
+    const m = text(el).match(/登录|验证|访问限制|请求太频繁/);
+    if (m) { restrictedHint = m[0]; break; }
+  }
+  if (restrictedHint) return accessStop('restricted_dialog', {dialogHint: restrictedHint});
   if (!uid) return {error:'IDENTITY_UNCONFIRMED'};
   if (uid !== opts.uid) return {error:'ACCOUNT_MISMATCH'};
   const targetPath=p=>p.replace(/^\/user\/profile\/[a-f0-9]{24}\/([a-f0-9]{24})\/?$/, '/explore/$1').replace(/^\/search_result\/([a-f0-9]{24})\/?$/, '/explore/$1').replace(/\/$/,'');
   if (opts.expectedPath && targetPath(u.pathname) !== targetPath(opts.expectedPath)) return {error:'TARGET_MISMATCH'};
   if (opts.query && u.searchParams.get('keyword') !== opts.query) return {error:'QUERY_MISMATCH'};
   const isAiSearch = opts.stage==='search' && /^\/search_result_ai\/?$/.test(u.pathname);
+  const extractAuthorProfile = () => {
+    if (opts.stage !== 'author') return null;
+    const root = document.querySelector?.('.user-info,.user-basic,.info-part,#userPageContainer,.user-page') || document.body;
+    if (!root || typeof root.querySelector !== 'function') return null;
+    const name = text(root.querySelector('.user-name,.user-nickname')).slice(0, 120);
+    const bio = text(root.querySelector('.user-desc,.desc')).slice(0, 600);
+    const redId = text(root.querySelector('.user-redId')).slice(0, 80);
+    const ipLocation = text(root.querySelector('.user-IP')).slice(0, 80);
+    const tags = [...(root.querySelectorAll?.('.user-tags .tag-item,.user-tags .tag,.tag-list .tag') || [])]
+      .filter(visible).map(e => text(e)).filter(Boolean).slice(0, 12);
+    const interactions = [...(root.querySelectorAll?.('.user-interactions > div,.data-info > div') || [])]
+      .filter(visible).map(e => text(e).replace(/\s+/g, ' ')).filter(Boolean).slice(0, 6);
+    const out = {};
+    if (name) out.name = name;
+    if (bio) out.bio = bio;
+    if (redId) out.redId = redId;
+    if (ipLocation) out.ipLocation = ipLocation;
+    if (tags.length) out.tags = tags;
+    if (interactions.length) out.interactions = interactions;
+    return Object.keys(out).length ? out : null;
+  };
   const detectEmptyAuthorProfile = () => {
     if (opts.stage !== 'author') return null;
     const loadingVis = [...document.querySelectorAll('.loading,.loading-container,[aria-busy="true"]')].some(visible);
@@ -464,12 +510,14 @@ export function inspectDom(opts) {
   const emptyAuthor = opts._emptyAuthor || (opts.stage==='author' && !selectResults() ? detectEmptyAuthorProfile() : null);
   if (emptyAuthor) {
     const sc = document.scrollingElement;
+    const profile = extractAuthorProfile();
     return {
       url:location.href, uid, stage:opts.stage, title:'', body:'', cards:[], media:[], selected:[], authors:[],
       position:{scrollTop:sc?.scrollTop || 0, scrollHeight:sc?.scrollHeight || 0, viewportHeight:sc?.clientHeight || 0,
         firstNoteId:null, lastNoteId:null, uniqueNoteCount:0, loading:false},
       sortControls:[], endSignals:[emptyAuthor.reason], explicitEnd:true,
       emptyProfile:true, emptyProfileReason:emptyAuthor.reason, profileHeaderText:emptyAuthor.headerText,
+      ...(profile ? {profile} : {}),
       visible:!document.hidden,
     };
   }
@@ -548,6 +596,8 @@ export function inspectDom(opts) {
     .filter(visible).slice(0,40).map(e=>({className:e.className,text:text(e).slice(0,250)})) : [];
   const body = text(scope.querySelector('#detail-desc,.note-text,.desc'));
   const title = text(scope.querySelector('#detail-title,.title'));
+  const publishDate = opts.stage==='body' ? text(scope.querySelector('.bottom-container .date,.note-content .date,.date')).slice(0, 80) : '';
+  const profile = opts.stage==='author' ? extractAuthorProfile() : null;
   const media = [...scope.querySelectorAll('.swiper img,.swiper-slide img,.note-content img,.content img,video source,video')]
     .map((e,i) => ({position:i+1,tag:e.tagName,url:e.currentSrc || e.src || '',alt:e.alt || ''}));
   const authors = opts.stage==='body' ? [...scope.querySelectorAll('.author a[href*="/user/profile/"],.author-wrapper a[href*="/user/profile/"]')]
@@ -620,6 +670,8 @@ export function inspectDom(opts) {
   }
   return {url:location.href,uid,stage:opts.stage,title,body,cards,media,selected,authors,
     position,sortControls,
+    ...(publishDate ? {publishDate} : {}),
+    ...(profile ? {profile} : {}),
     ...(videoStreams.length ? {videoStreams, ...(videoDuration !== null ? {videoDuration} : {})} : {}),
     ...(isAiSearch ? {aiSearchRoute:true, aiSummary} : {}),
     endSignals:ends,explicitEnd:isAiSearch ? true : ends.some(s=>/^(?:-\s*THE END\s*-|没有更多了?|已显示全部|到底了)$/.test(s)),
@@ -1961,7 +2013,7 @@ async function respond(cfg) {
       'daemon-not-running':'CONNECTOR_OFFLINE','tab_gone':'TARGET_MISSING','command_result_unknown':'COMMAND_OUTCOME_UNKNOWN',
       'command_lost':'COMMAND_OUTCOME_UNKNOWN','result_evicted':'COMMAND_OUTCOME_UNKNOWN','session_busy':'ACCOUNT_BUSY'};
     const code=codes[e.code] || (/^[A-Z][A-Z0-9_]+$/.test(e.message)?e.message:'CONNECTOR_ERROR');
-    return {ok:false,requestId:cfg.requestId,error:{code,detail:String(e.detail || e.message).slice(0,300)}};
+    return {ok:false,requestId:cfg.requestId,error:{code,detail:String(e.detail || e.message).slice(0,300),...(e.stopDetail ? {stopDetail:e.stopDetail} : {})}};
   }
 }
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href===import.meta.url) {

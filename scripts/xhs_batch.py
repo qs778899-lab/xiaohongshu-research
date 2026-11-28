@@ -99,13 +99,17 @@ def routing_group(task):
     return '|'.join(d.get('routing_doctors',[])) or d.get('doctor') or d.get('target') or task['entity_key']
 
 
-def select_ready(tasks, state=None, explicit_ids=None):
+def select_ready(tasks, state=None, explicit_ids=None, *, search_round_robin=False, search_task_counts=None):
     """Shared fairness primitive; callers enforce transport-specific eligibility first."""
     state=state or {}
+    counts=search_task_counts or {}
     if explicit_ids is not None:
         rank={tid:i for i,tid in enumerate(explicit_ids)}
         selected=[t for t in tasks if t['id'] in rank]
-        task=min(selected,key=lambda t:rank[t['id']],default=None)
+        if search_round_robin and selected and all(t['payload'].get('stage')=='search' for t in selected):
+            task=min(selected,key=lambda t:(counts.get(t['id'],0),t.get('turn',0),rank[t['id']]),default=None)
+        else:
+            task=min(selected,key=lambda t:rank[t['id']],default=None)
         if task is not None:
             progress=task['payload'].get('bridge',{});known=progress.get('hashes');reviewed=progress.get('reviewed_hashes')
             payload=task['payload'];stage=payload.get('stage')
@@ -139,6 +143,8 @@ def select_ready(tasks, state=None, explicit_ids=None):
     elif active:
         other=[t for t in tasks if group(t)!=active]
         if other:candidates=other
+    if search_round_robin and candidates and all(t['payload'].get('stage')=='search' for t in candidates):
+        return min(candidates,key=lambda t:(counts.get(t['id'],0),t.get('turn',0),t.get('priority',50),t.get('updated',''),t['id']),default=None)
     return min(candidates,key=lambda t:(t.get('turn',0),t.get('priority',50),t.get('updated',''),t['id']),default=None)
 
 
@@ -520,6 +526,10 @@ def main():
             arg.add_argument("--binding", help="Explicit project bridge binding")
             arg.add_argument("--actor", choices=("codex", "gemini"), default="codex")
             arg.add_argument("--fast-mode", action="store_true")
+            arg.add_argument("--search-round-robin", action="store_true",
+                             help="Rotate fairly across ready search queries instead of exhausting one query first")
+            arg.add_argument("--max-pages-per-search", type=int, default=None,
+                             help="Cap pages collected per search task in this run")
             arg.add_argument("--home-restore-authorization", help="Existing explicit authorization; only owned homepage recovery")
             arg.add_argument("--units", type=int, default=10)
             arg.add_argument("--max-seconds", type=int, default=1800 if command == "work" else 600)
@@ -544,6 +554,8 @@ def main():
                     home_restore_authorization=args.home_restore_authorization,
                     actor=args.actor,
                     fast_mode=args.fast_mode,
+                    search_round_robin=args.search_round_robin,
+                    max_pages_per_search=args.max_pages_per_search,
                     emit=lambda value: print(json.dumps(value, ensure_ascii=False), flush=True) if value.get('event')=='unit' else None)
         if args.checkpoint_file:
             args.checkpoint_file.parent.mkdir(parents=True,exist_ok=True)

@@ -45,8 +45,9 @@ def retry_on_busy(fn, *, max_attempts=10, wait_seconds=1.5, sleep=time.sleep):
 
 
 class BridgeError(legacy.ResearchError):
-    def __init__(self, code):
+    def __init__(self, code, detail=None):
         self.code = code
+        self.detail = detail
         super().__init__(code)
 
 
@@ -207,11 +208,13 @@ class Driver:
             self.metrics['calls']+=1
             self.metrics['elapsed_seconds']+=time.monotonic()-started
         if not packet.get('ok'):
+            err_obj = packet.get('error', {}) if isinstance(packet.get('error'), dict) else {}
             if binding and binding.get('project'):
-                legacy.write_json(Path(binding['project'])/'bridge'/'last-driver-error.json',{'action':action,'role':role,'error':packet.get('error',{}),'at':legacy.now()})
-            raise BridgeError(packet.get('error', {}).get('code', 'CONNECTOR_ERROR'))
+                legacy.write_json(Path(binding['project'])/'bridge'/'last-driver-error.json',{'action':action,'role':role,'error':err_obj,'at':legacy.now()})
+            raise BridgeError(err_obj.get('code', 'CONNECTOR_ERROR'), detail=err_obj.get('stopDetail'))
         data = packet.get('data')
-        if isinstance(data, dict) and data.get('error'): raise BridgeError(data['error'])
+        if isinstance(data, dict) and data.get('error'):
+            raise BridgeError(data['error'], detail=data.get('stopDetail'))
         return data
 
 
@@ -324,10 +327,21 @@ def lease(project, b):
 
 def save_failure(project, name, b, exc, keys=None):
     code = getattr(exc, 'code', 'SHARED_STOP' if isinstance(exc, legacy.StopRun) else 'CONNECTOR_ERROR')
-    b['state'] = 'blocked'; b['last_error'] = {'code': code, 'at': legacy.now()}
+    detail = getattr(exc, 'detail', None)
+    now_ts = legacy.now()
+    err_entry = {'code': code, 'at': now_ts}
+    if isinstance(detail, dict) and detail:
+        err_entry['detail'] = detail
+    b['state'] = 'blocked'; b['last_error'] = err_entry
     save_binding(project, name, b)
-    if code == 'ACCESS_STOP' and keys:
-        identity.stop_all(keys, 'Observed browser login/verification/access restriction')
+    if code == 'ACCESS_STOP':
+        # Credential-free structured diagnostic for triage; STOP semantics remain fail-closed.
+        legacy.write_json(Path(project)/'bridge'/'last-access-stop.json', {
+            'at': now_ts, 'binding': name, 'code': code,
+            'detail': detail if isinstance(detail, dict) else {},
+        })
+        if keys:
+            identity.stop_all(keys, 'Observed browser login/verification/access restriction')
 
 
 def fork_binding(project,parent_name,name,intent,authorization,driver=None):
@@ -2279,17 +2293,18 @@ def observed_comment_ids(project,note):
     return ids
 
 
-def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=None,review_limit=20,search_pages=5,round_id=None,home_restore_authorization=None,*,actor='codex',fast_mode=False,non_blocking_review=False,max_review_backlog=20,jitter_seconds=0.0,deep_options=None,stop_event=None,**unused):
+def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=None,review_limit=20,search_pages=5,round_id=None,home_restore_authorization=None,*,actor='codex',fast_mode=False,non_blocking_review=False,max_review_backlog=20,jitter_seconds=0.0,deep_options=None,stop_event=None,search_round_robin=False,max_pages_per_search=None,**unused):
     from xhs_batch import batch_lock,select_ready,routing_group
     import xhs_rounds as rounds
     wall_started=time.monotonic()
     if actor not in {'codex','gemini'}:raise BridgeError('INVALID_ACTOR')
     if not 1<=units<=100 or not 1<=max_seconds<=3600 or interval<3 or jitter_seconds<0 or jitter_seconds>interval or max_review_backlog<1:raise BridgeError('INVALID_BUDGET')
+    if max_pages_per_search is not None and (not isinstance(max_pages_per_search,int) or not 1<=max_pages_per_search<=50):raise BridgeError('INVALID_BUDGET')
     validated_deep=_validate_deep_options(deep_options) if deep_options is not None else None
     b=load_binding(project,name);driver=Driver(b['runtime']);started=time.monotonic();done=0
     if home_restore_authorization:
         b['allow_home_restore']={'authorization':home_restore_authorization,'at':legacy.now()};save_binding(project,name,b)
-    result={'event':'checkpoint','reason':'batch_budget','processed_units':0};search_units=0
+    result={'event':'checkpoint','reason':'batch_budget','processed_units':0};search_units=0;search_pages_by_task={}
     root=Path(project)/'bridge';pause=root/'PAUSE';state=legacy.read_json(root/'scheduler.json',{})
     if pause.exists():driver.close();return {'event':'paused','reason':'requested','processed_units':0}
     with batch_lock(root/'runner'):
@@ -2340,11 +2355,12 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                     if p['stage']=='replies':
                         roots=[x for x in allrows if x['payload'].get('target')==p['target'] and x['payload'].get('stage')=='roots']
                         if not reply_scope and roots and roots[0]['status']!='complete' and not root_pagination_ended(roots[0]['payload'].get('bridge',{})):continue
+                    if p['stage']=='search' and max_pages_per_search is not None and search_pages_by_task.get(t['id'],0)>=max_pages_per_search:continue
                     rows.append(t)
                 if (b.get('web_channel_authorization') or b.get('web_parent_authorization')) and not b.get('web_validation'):rows=[t for t in rows if t['payload']['stage']=='body']
                 if not rows:
                     result.update(event='handoff',reason='codex_review_or_remaining_gaps' if actor=='codex' else 'gemini_review_or_remaining_gaps');break
-                task=select_ready(rows,state,selection_ids);unit_start=time.monotonic();calls_before=getattr(driver,'metrics',{}).get('calls',0)
+                task=select_ready(rows,state,selection_ids,search_round_robin=search_round_robin,search_task_counts=search_pages_by_task);unit_start=time.monotonic();calls_before=getattr(driver,'metrics',{}).get('calls',0)
                 comment_ids_before=observed_comment_ids(db,task['payload']['target']) if task['payload']['stage'] in {'roots','replies'} else set()
                 try:
                     if task['payload']['stage'] in {'images','video'}:
@@ -2393,7 +2409,9 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                 new_comments=len(observed_comment_ids(db,task['payload']['target'])-comment_ids_before) if task['payload']['stage'] in {'roots','replies'} else 0
                 metric={'seconds':time.monotonic()-unit_start,'browser_calls':getattr(driver,'metrics',{}).get('calls',0)-calls_before,'stage':task['payload']['stage'],'duplicate':r.get('duplicate',False) and not new_notes and not new_comments,'gap':r.get('local_gap'),'new_note_ids':new_notes,'new_unique_comments':new_comments,'metric_scope':'project_note_comment_ids_v2','note_id':task['payload']['target']}
                 db.db.execute('INSERT INTO execution_metrics(task_id,body,at) VALUES(?,?,?)',(task['id'],rounds.packed(metric),legacy.now()));db.db.commit()
-                if task['payload']['stage']=='search':search_units+=1
+                if task['payload']['stage']=='search':
+                    search_units+=1
+                    search_pages_by_task[task['id']]=search_pages_by_task.get(task['id'],0)+1
                 if emit:emit({'event':'unit','task_id':task['id'],**r})
                 if not non_blocking_review and (state['group_units']>=10 or search_units>=search_pages or done>=review_limit):
                     result.update(event='handoff',reason='codex_reading_checkpoint' if actor=='codex' else 'gemini_reading_checkpoint');break

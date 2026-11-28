@@ -486,7 +486,10 @@ def review_one_task(project: Path, task_id: str, client: gc.GeminiClient, resear
     }
 
 
-def _select_sticky_task(rows: list[dict], active_note: str | None) -> dict:
+def _select_sticky_task(rows: list[dict], active_note: str | None, *,
+                        search_round_robin: bool = False,
+                        search_task_counts: dict[str, int] | None = None,
+                        task_rank: dict[str, int] | None = None) -> dict:
     """Prefer finishing the currently open detail note (body->roots->replies) before switching tabs."""
     if active_note:
         same_note = [t for t in rows if t['payload'].get('target') == active_note
@@ -494,6 +497,15 @@ def _select_sticky_task(rows: list[dict], active_note: str | None) -> dict:
         if same_note:
             same_note.sort(key=lambda t: (STAGE_COLLECT_ORDER.get(t['payload']['stage'], 99), t.get('priority', 50), t['id']))
             return same_note[0]
+    counts = search_task_counts or {}
+    if search_round_robin and all(t['payload'].get('stage') == 'search' for t in rows):
+        rows.sort(key=lambda t: (
+            counts.get(t['id'], 0),
+            t.get('turn', 0),
+            task_rank[t['id']] if task_rank and t['id'] in task_rank else t.get('priority', 50),
+            t['id'],
+        ))
+        return rows[0]
     rows.sort(key=lambda t: (STAGE_COLLECT_ORDER.get(t['payload'].get('stage'), 99),
                              t.get('turn', 0), t.get('priority', 50), t['id']))
     return rows[0]
@@ -501,8 +513,15 @@ def _select_sticky_task(rows: list[dict], active_note: str | None) -> dict:
 
 def _pick_next_collect_task(db: xp.Project, binding: dict, *, round_id: str | None,
                             include_media: bool, active_note: str | None,
-                            stages: set[str] | None = None) -> tuple[dict | None, int]:
+                            stages: set[str] | None = None,
+                            task_ids: list[str] | None = None,
+                            search_round_robin: bool = False,
+                            max_pages_per_search: int | None = None,
+                            search_task_counts: dict[str, int] | None = None) -> tuple[dict | None, int]:
     allowed = set(rounds.task_ids(db, round_id)) if round_id else None
+    selected_ids = set(task_ids) if task_ids is not None else None
+    task_rank = {tid: i for i, tid in enumerate(task_ids)} if task_ids is not None else None
+    counts = search_task_counts or {}
     dispatch = native.dispatch_snapshot(db)
     allrows = [db.task(r[0], native_dispatch=dispatch) for r in db.db.execute("SELECT id FROM tasks WHERE kind='native'")]
     pending_reviews = sum(
@@ -518,9 +537,13 @@ def _pick_next_collect_task(db: xp.Project, binding: dict, *, round_id: str | No
             continue
         if stages is not None and stage not in stages:
             continue
+        if selected_ids is not None and t['id'] not in selected_ids:
+            continue
         if stage in {'images', 'video'} and not include_media:
             continue
         if allowed is not None and t['id'] not in allowed:
+            continue
+        if stage == 'search' and max_pages_per_search is not None and counts.get(t['id'], 0) >= max_pages_per_search:
             continue
         if stage in {'roots', 'replies'}:
             t = bridge.sync_shared_comment_stall(db, t)
@@ -547,7 +570,8 @@ def _pick_next_collect_task(db: xp.Project, binding: dict, *, round_id: str | No
         rows = [t for t in rows if t['payload']['stage'] == 'body']
     if not rows:
         return None, pending_reviews
-    return _select_sticky_task(rows, active_note), pending_reviews
+    return _select_sticky_task(rows, active_note, search_round_robin=search_round_robin,
+                               search_task_counts=counts, task_rank=task_rank), pending_reviews
 
 
 def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
@@ -556,7 +580,9 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                  max_review_backlog: int = 20, round_id: str | None = None,
                  auto_enqueue: bool = True, auto_expand_queries: bool = False,
                  max_expanded_queries: int = 0, include_media: bool = False,
-                 stages: set[str] | None = None, allow_unsettled_page1: bool = False,
+                 stages: set[str] | None = None, task_ids: list[str] | None = None,
+                 search_round_robin: bool = False, max_pages_per_search: int | None = None,
+                 allow_unsettled_page1: bool = False,
                  deep_options: dict | None = None, client: gc.GeminiClient | None = None,
                  driver=None, emit=None, clock=time.monotonic, sleep=time.sleep) -> dict:
     """Run dual-track async collection + parallel Gemini review (or collect-only / review-only)."""
@@ -564,6 +590,8 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
         raise legacy.ResearchError('Mode must be api-async, collect-only, or review-only')
     if not 1 <= units <= 500 or not 1 <= max_seconds <= 7200 or interval < 3.0 or jitter < 0 or jitter > interval:
         raise legacy.ResearchError('Invalid pipeline budget or pacing interval')
+    if max_pages_per_search is not None and (not isinstance(max_pages_per_search, int) or not 1 <= max_pages_per_search <= 50):
+        raise legacy.ResearchError('Invalid max_pages_per_search budget')
     if not 1 <= review_workers <= 16 or max_review_backlog < 1:
         raise legacy.ResearchError('Invalid reviewer worker count or backlog threshold')
 
@@ -682,6 +710,7 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
         validated_deep = bridge._validate_deep_options(deep_options or DEFAULT_DEEP_OPTIONS)
         active_note: str | None = None
         idle_polls = 0
+        search_task_counts: dict[str, int] = {}
         try:
             while stats['units_collected'] < units and clock() - started < max_seconds:
                 if pause_file.exists():
@@ -696,7 +725,10 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                         b = bridge.load_binding(project, binding_name)
                         task, pending_reviews = _pick_next_collect_task(
                             db, b, round_id=round_id, include_media=include_media,
-                            active_note=active_note, stages=stages)
+                            active_note=active_note, stages=stages, task_ids=task_ids,
+                            search_round_robin=search_round_robin,
+                            max_pages_per_search=max_pages_per_search,
+                            search_task_counts=search_task_counts)
                     finally:
                         db.close()
                 if pending_reviews >= max_review_backlog:
@@ -788,6 +820,8 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                         db.close()
                 if stage in {'body', 'roots', 'replies'}:
                     active_note = task['payload']['target']
+                if stage == 'search':
+                    search_task_counts[task['id']] = search_task_counts.get(task['id'], 0) + 1
                 stats['units_collected'] += 1
                 record_event({'event': 'unit_collected', 'task_id': task['id'], 'stage': stage,
                               'target': task['payload']['target'], 'elapsed_s': round(clock() - unit_start, 3),
@@ -862,9 +896,13 @@ def export_review_batch(project: Path, output_path: Path, *, limit: int = 8,
                 }
                 if stage in {'search', 'author'}:
                     entry['cards'] = _extract_cards_from_packet(packet)
+                    if stage == 'author' and packet.get('snapshots'):
+                        snap = json.loads(Path(packet['snapshots'][-1]['file']).read_text(encoding='utf-8'))
+                        if isinstance(snap.get('profile'), dict):
+                            entry['profile'] = snap['profile']
                 elif stage == 'body' and packet.get('snapshots'):
                     snap = json.loads(Path(packet['snapshots'][-1]['file']).read_text(encoding='utf-8'))
-                    entry['body_snapshot'] = {k: snap.get(k) for k in ('url', 'title', 'body', 'authors', 'media')}
+                    entry['body_snapshot'] = {k: snap.get(k) for k in ('url', 'title', 'body', 'publishDate', 'authors', 'media')}
                 elif stage in {'roots', 'replies'}:
                     entry['compact_review'] = rounds.compact_review(packet)
                 elif stage == 'images':
@@ -1175,6 +1213,11 @@ def main() -> int:
     r.add_argument('--max-expanded-queries', type=int, default=0)
     r.add_argument('--include-media', action='store_true')
     r.add_argument('--stages', help='Optional comma-separated stage filter (e.g. search or body,roots)')
+    r.add_argument('--task-list', type=Path, help='Optional JSON file of explicit task IDs to collect')
+    r.add_argument('--search-round-robin', action='store_true',
+                   help='Rotate fairly across ready search queries instead of exhausting one query first')
+    r.add_argument('--max-pages-per-search', type=int, default=None,
+                   help='Cap pages collected per search task in this run')
     r.add_argument('--allow-unsettled-page1', action='store_true',
                    help='Allow page-1 default-sort search card extraction when background masonry layout is unsettled.')
     r.add_argument('--fast-model')
@@ -1229,13 +1272,18 @@ def main() -> int:
             invalid = stage_filter - set(bridge.STAGES)
             if invalid:
                 raise legacy.ResearchError(f'Invalid --stages values: {sorted(invalid)}')
+        explicit_ids = None
+        if args.task_list:
+            from xhs_batch import parse_task_ids
+            explicit_ids = parse_task_ids(args.task_list)
         result = run_pipeline(
             args.project, args.binding, research_goal=args.research_goal, mode=args.mode,
             units=args.units, max_seconds=args.max_seconds, interval=args.interval, jitter=args.jitter,
             review_workers=args.review_workers, max_review_backlog=args.max_review_backlog,
             round_id=args.round_id, auto_enqueue=args.auto_enqueue,
             auto_expand_queries=args.auto_expand_queries, max_expanded_queries=args.max_expanded_queries,
-            include_media=args.include_media, stages=stage_filter,
+            include_media=args.include_media, stages=stage_filter, task_ids=explicit_ids,
+            search_round_robin=args.search_round_robin, max_pages_per_search=args.max_pages_per_search,
             allow_unsettled_page1=args.allow_unsettled_page1, client=cli,
             emit=lambda ev: print(json.dumps(ev, ensure_ascii=False), flush=True),
         )
