@@ -123,21 +123,30 @@ def _read_unreviewed_media_items(db: xp.Project, task: dict) -> list[dict]:
     ).fetchall()
     out = []
     for row in rows:
-        if row['kind'] != 'image' or not str(row['media_key']).startswith('body:'):
+        key = str(row['media_key'])
+        kind = row['kind']
+        is_body = kind == 'image' and key.startswith('body:')
+        is_comment = kind == 'comment_image' and key.startswith('comment:')
+        if not (is_body or is_comment):
             continue
         body = json.loads(row['body'])
         file_path = body.get('file', '')
         sha = body.get('sha256', '')
-        pos = body.get('position')
+        pos = body.get('position') if isinstance(body.get('position'), int) else body.get('image_index')
         if file_path and sha and isinstance(pos, int) and Path(file_path).is_file():
-            out.append({
-                'media_key': row['media_key'],
+            item = {
+                'media_key': key,
+                'kind': kind,
                 'note_id': note_id,
                 'position': pos,
                 'file': file_path,
                 'sha256': sha,
-                'url': body.get('url', ''),
-            })
+                'url': body.get('url', '') or body.get('source_asset_url', ''),
+            }
+            if is_comment:
+                item['comment_id'] = body.get('comment_id', '')
+                item['comment_context'] = body.get('comment_context') or {}
+            out.append(item)
     return out
 
 
@@ -941,27 +950,46 @@ def commit_review_batch(project: Path, results_path: Path, *, auto_enqueue: bool
                                     for f in comment_res['findings']]
                     elif stage == 'images':
                         media_items = _read_unreviewed_media_items(db, task)
-                        by_pos = {m['position']: m for m in media_items}
+                        by_key = {m['media_key']: m for m in media_items}
+                        by_pos = {m['position']: m for m in media_items if m['media_key'].startswith('body:')}
                         media_keys = []
                         obs_list = review_body.get('images') if isinstance(review_body, dict) else None
                         if not isinstance(obs_list, list) or not obs_list:
                             raise gc.GeminiClientError('GROUNDING_MEDIA_REQUIRED', 'images list required')
                         summaries = []
                         for img_res in obs_list:
-                            pos = img_res.get('position')
-                            if pos not in by_pos:
-                                raise gc.GeminiClientError('GROUNDING_MEDIA_MISMATCH', f'Unknown position {pos}')
-                            m = by_pos[pos]
+                            req_key = img_res.get('media_key')
+                            if req_key is not None:
+                                if req_key not in by_key:
+                                    raise gc.GeminiClientError('GROUNDING_MEDIA_MISMATCH', f'Unknown media_key {req_key}')
+                                m = by_key[req_key]
+                                pos = m['position']
+                            else:
+                                pos = img_res.get('position')
+                                if pos not in by_pos:
+                                    raise gc.GeminiClientError('GROUNDING_MEDIA_MISMATCH', f'Unknown position {pos}')
+                                m = by_pos[pos]
                             val = gc.validate_media_image_result(img_res, m['note_id'], pos, m['sha256'])
-                            summaries.append(f'pos {pos}: {val["observation"][:120]}')
+                            summaries.append(f'{m["media_key"]}: {val["observation"][:120]}')
                             aliases.extend(val.get('discovered_aliases') or [])
+                            findings.append({
+                                'at': legacy.now(), 'task_id': tid, 'stage': 'images',
+                                'note_id': m['note_id'], 'media_key': m['media_key'],
+                                'position': pos, 'sha256': m['sha256'],
+                                'reviewer': 'gemini', 'model': entry.get('model') or model_label,
+                                'readable': val['readable'], 'observation': val['observation'],
+                                'ocr_key_quotes': val['ocr_key_quotes'],
+                            })
                             if val['readable'] and not val['blank_or_unloaded']:
                                 media_keys.append(m['media_key'])
                                 positions.append(m['media_key'])
                             else:
                                 gaps.append(f'{m["media_key"]}:unreadable_or_blank')
                         summary = '; '.join(summaries)
-                        gaps.append('comment_attachments_and_video_separate')
+                        if not any(k.startswith('comment:') for k in media_keys):
+                            gaps.append('comment_attachments_and_video_separate')
+                        else:
+                            gaps.append('video_separate')
                     else:
                         raise gc.GeminiClientError('UNSUPPORTED_STAGE', stage)
 

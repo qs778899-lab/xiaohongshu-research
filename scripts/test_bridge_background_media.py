@@ -298,6 +298,227 @@ class BackgroundMediaTests(unittest.TestCase):
         with self.assertRaisesRegex(bridge.BridgeError, 'REPAIR_PROBE_ALREADY_USED'):
             media.verify_background_fix(self.p.path, 'test', self.tid, 'duplicate probe', driver=driver)
 
+    def test_background_lazy_unloaded_slide_acquires_cdn_asset_and_rejects_unloaded_video(self):
+        self._enable_background()
+        slides = [
+            self._image_slides(1)[0],
+            {
+                'kind': 'empty_or_unloaded',
+                'mediaStatus': 'empty_or_unloaded',
+                'screenshotReady': False,
+                'evidence': {
+                    'root': {'visible': True},
+                    'activeSlide': {'visible': True},
+                    'videos': [],
+                    'images': [{
+                        'loaded': False,
+                        'visible': True,
+                        'complete': False,
+                        'naturalWidth': 0,
+                        'naturalHeight': 0,
+                        'src': '',
+                        'attributeSrc': 'https://sns-webpic-qc.xhscdn.com/202611281800/abcdef0123456789abcdef0123456789/lazy-slide-2.webp',
+                    }],
+                },
+            },
+        ]
+
+        class LazyDriver(BackgroundCarouselDriver):
+            def call(self, action, *args, **fields):
+                self.actions.append(action)
+                if action == 'media_state':
+                    s = self.slides[self.current]
+                    return {
+                        'index': self.current,
+                        'count': len(self.slides),
+                        'kind': s['kind'],
+                        'mediaStatus': s.get('mediaStatus', 'rendered_decoded_media'),
+                        'screenshotReady': s.get('screenshotReady', True),
+                        'mediaEvidence': s['evidence'],
+                    }
+                if action == 'media_select':
+                    self.current = fields['index']
+                    return {'selectionSubmitted': True}
+                raise AssertionError(f'Forbidden action {action}')
+
+        driver = LazyDriver(slides)
+        meta = {'page': 'p1', 'url': URL, 'visible': False}
+
+        def fake_opener(req, timeout=30):
+            return FakeResponse(SYNTHETIC_WEBP, req.full_url, 'image/webp')
+
+        with patch.object(bridge, 'lease', lambda *a, **k: contextlib.nullcontext(['k1'])), \
+             patch.object(bridge, 'verify_tab', return_value=meta), \
+             patch.object(bridge, 'save_binding'), \
+             patch.object(bridge, 'save_failure'), \
+             patch.object(media.time, 'sleep'):
+            res = media.capture_background_assets(
+                self.p.path, 'test', self.tid, [1, 2], driver=driver, opener=fake_opener
+            )
+        self.assertEqual(len(res['captures']), 2)
+        self.assertFalse(res['captures'][0]['dom_decode_deferred_background'])
+        self.assertTrue(res['captures'][1]['dom_decode_deferred_background'])
+        self.assertTrue(Path(res['captures'][1]['file']).is_file())
+
+        # Unloaded slide that contains a <video> MUST still fail closed with MEDIA_EMPTY_OR_UNLOADED.
+        slides[1]['evidence']['videos'] = [{'src': 'blob:https://www.xiaohongshu.com/demo', 'loaded': False}]
+        driver_video = LazyDriver(slides)
+        with patch.object(bridge, 'lease', lambda *a, **k: contextlib.nullcontext(['k1'])), \
+             patch.object(bridge, 'verify_tab', return_value=meta), \
+             patch.object(bridge, 'save_binding'), \
+             patch.object(bridge, 'save_failure'), \
+             patch.object(media.time, 'sleep'):
+            with self.assertRaisesRegex(bridge.BridgeError, 'MEDIA_EMPTY_OR_UNLOADED'):
+                media.capture_background_assets(
+                    self.p.path, 'test', self.tid, [2], driver=driver_video, opener=fake_opener
+                )
+
+    def test_verify_background_fix_recovers_media_empty_or_unloaded_hold(self):
+        self._enable_background()
+        bridge.hold_task(self.p, self.tid, 'MEDIA_EMPTY_OR_UNLOADED')
+        driver = BackgroundCarouselDriver(self._image_slides(1))
+        meta = {'page': 'p1', 'url': URL, 'visible': False}
+
+        orig_download = media._download_observed_cdn_image
+
+        def patched_download(url, out_dir, position, *, opener=None, **kw):
+            return orig_download(url, out_dir, position, opener=lambda req, timeout=30: FakeResponse(SYNTHETIC_WEBP, req.full_url, 'image/webp'), **kw)
+
+        with patch.object(bridge, 'lease', lambda *a, **k: contextlib.nullcontext(['k1'])), \
+             patch.object(bridge, 'verify_tab', return_value=meta), \
+             patch.object(bridge, 'save_binding'), \
+             patch.object(bridge, 'save_failure'), \
+             patch.object(media, '_download_observed_cdn_image', side_effect=patched_download):
+            res = media.verify_background_fix(self.p.path, 'test', self.tid, 'lazy slide fix', driver=driver)
+        self.assertTrue(res['repair_verified'])
+        self.assertNotIn('fault', self.p.task(self.tid)['payload']['bridge'])
+
+    def test_background_comment_images_capture_expired_distinction_and_hybrid_review(self):
+        import xhs_gemini_pipeline as pipeline
+        import xhs_rounds as rounds
+
+        self._enable_background()
+        rounds.schema(self.p)
+        cid_ok = 'a' * 24
+        cid_exp = 'b' * 24
+        ok_url = 'https://sns-webpic-qc.xhscdn.com/202611281830/0123456789abcdef0123456789abcdef/comment/photo1.webp'
+        exp_url = 'https://sns-webpic-qc.xhscdn.com/202001010000/0123456789abcdef0123456789abcdef/comment/old.webp'
+        self.p.db.execute(
+            'INSERT OR REPLACE INTO media_inventory VALUES(?,?,?,?,?)',
+            (NOTE, f'comment:{cid_ok}:1', 'comment_image', rounds.packed({'commentId': cid_ok, 'media': ok_url}), 'uninspected'),
+        )
+        self.p.db.execute(
+            'INSERT OR REPLACE INTO media_inventory VALUES(?,?,?,?,?)',
+            (NOTE, f'comment:{cid_exp}:1', 'comment_image', rounds.packed({'commentId': cid_exp, 'media': exp_url}), 'uninspected'),
+        )
+        self.p.db.commit()
+
+        def comment_opener(req, timeout=30):
+            if 'old.webp' in req.full_url:
+                raise HTTPError(req.full_url, 403, 'Forbidden', {}, None)
+            return FakeResponse(SYNTHETIC_WEBP, req.full_url, 'image/webp')
+
+        with patch.object(bridge, 'lease', lambda *a, **k: contextlib.nullcontext(['k1'])), \
+             patch.object(bridge, 'save_failure') as save_fail:
+            res = media.collect_background_comment_images(self.p.path, 'test', NOTE, opener=comment_opener)
+        save_fail.assert_not_called()
+        self.assertEqual(res['captured_count'], 1)
+        self.assertEqual(len(res['expired']), 1)
+        self.assertEqual(res['expired'][0]['comment_id'], cid_exp)
+
+        # Fresh 403 (non-expired) MUST still fail closed with ACCESS_STOP.
+        cid_fresh403 = 'c' * 24
+        fresh_url = 'https://sns-webpic-qc.xhscdn.com/comment/fresh-blocked.webp'
+        self.p.db.execute(
+            'INSERT OR REPLACE INTO media_inventory VALUES(?,?,?,?,?)',
+            (NOTE, f'comment:{cid_fresh403}:1', 'comment_image', rounds.packed({'commentId': cid_fresh403, 'media': fresh_url}), 'uninspected'),
+        )
+        self.p.db.commit()
+        with patch.object(bridge, 'lease', lambda *a, **k: contextlib.nullcontext(['k1'])), \
+             patch.object(bridge, 'save_failure') as save_fail:
+            with self.assertRaisesRegex(bridge.BridgeError, 'ACCESS_STOP'):
+                media.collect_background_comment_images(
+                    self.p.path, 'test', NOTE,
+                    opener=lambda req, timeout=30: (_ for _ in ()).throw(HTTPError(req.full_url, 403, 'Forbidden', {}, None)),
+                )
+            save_fail.assert_called_once()
+
+        # Export & commit hybrid visual review for the captured comment image.
+        exp_path = self.p.path / 'export-comment-img.json'
+        exported = pipeline.export_review_batch(self.p.path, exp_path, limit=5, include_media=True)
+        self.assertEqual(exported['task_count'], 1)
+        batch = json.loads(exp_path.read_text(encoding='utf-8'))
+        t = batch['tasks'][0]
+        cm_items = [m for m in t['media_items'] if m['media_key'] == f'comment:{cid_ok}:1']
+        self.assertEqual(len(cm_items), 1)
+        res_path = self.p.path / 'commit-comment-img.json'
+        res_path.write_text(json.dumps({
+            'results': [{
+                'task_id': t['task_id'],
+                'packet_id': t['packet_id'],
+                'review': {
+                    'images': [{
+                        'media_key': f'comment:{cid_ok}:1',
+                        'position': 1,
+                        'readable': True,
+                        'blank_or_unloaded': False,
+                        'observation': 'Synthetic clinic registration slip observed in comment photo.',
+                        'ocr_key_quotes': ['Clinic Slip'],
+                        'commercial_signals': [],
+                        'discovered_aliases': ['SyntheticAlias'],
+                        'gaps': [],
+                    }],
+                },
+            }],
+        }, ensure_ascii=False), encoding='utf-8')
+        committed = pipeline.commit_review_batch(self.p.path, res_path, auto_enqueue=False)
+        self.assertEqual(committed['committed'], 1)
+        self.assertEqual(committed['errors'], [])
+        row = self.p.db.execute(
+            'SELECT state FROM media_inventory WHERE note_id=? AND media_key=?',
+            (NOTE, f'comment:{cid_ok}:1'),
+        ).fetchone()
+        self.assertEqual(row['state'], 'reviewed')
+
+    def test_collect_and_transcribe_video_offline_whisper_and_keyframes(self):
+        self._enable_background()
+        fake_model = self.p.path / 'ggml-medium.bin'
+        fake_model.write_bytes(b'model')
+        synthetic_mp4 = b'\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomsynthetic-mp4-stream'
+
+        def fake_runner(cmd, **kwargs):
+            if '-ar' in cmd:
+                Path(cmd[-1]).write_bytes(b'RIFF\x00\x00\x00\x00WAVE')
+            elif '-oj' in cmd:
+                prefix = cmd[cmd.index('-of') + 1]
+                Path(prefix + '.json').write_text(json.dumps({
+                    'transcription': [
+                        {'offsets': {'from': 0, 'to': 2500}, 'text': 'Synthetic spoken sample segment one'},
+                        {'offsets': {'from': 2500, 'to': 5000}, 'text': 'Synthetic spoken sample segment two'},
+                    ]
+                }, ensure_ascii=False), encoding='utf-8')
+                Path(prefix + '.srt').write_text('1\n00:00:00,000 --> 00:00:02,500\nSynthetic spoken sample segment one\n', encoding='utf-8')
+            elif '-frames:v' in cmd:
+                Path(cmd[-1]).write_bytes(b'\xff\xd8\xff\xe0synthetic-jpg')
+
+        with patch.object(bridge, 'lease', lambda *a, **k: contextlib.nullcontext(['k1'])), \
+             patch.object(bridge, 'save_failure'):
+            rec = media.collect_and_transcribe_video(
+                self.p.path, 'test', NOTE,
+                video_url='https://sns-video-bd.xhscdn.com/stream/demo.mp4',
+                ffmpeg='/usr/bin/ffmpeg', whisper='/usr/bin/whisper-cli', model=str(fake_model),
+                opener=lambda req, timeout=60: FakeResponse(synthetic_mp4, req.full_url, 'video/mp4'),
+                runner=fake_runner,
+            )
+        self.assertEqual(rec['kind'], 'video')
+        self.assertFalse(rec['reviewed'])
+        self.assertEqual(rec['segments_count'], 2)
+        self.assertIn('Synthetic spoken sample', rec['full_text_preview'])
+        self.assertEqual(len(rec['keyframes']), 4)
+        self.assertTrue(Path(rec['transcript_file']).is_file())
+        row = self.p.db.execute("SELECT state FROM media_inventory WHERE note_id=? AND media_key='video:1'", (NOTE,)).fetchone()
+        self.assertEqual(row['state'], 'captured_unreviewed')
+
 
 if __name__ == '__main__':
     unittest.main()

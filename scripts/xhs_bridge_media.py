@@ -5,9 +5,10 @@ import json
 import hashlib
 import os
 import re
+import subprocess
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, parse_qsl
@@ -19,7 +20,9 @@ import xhs_project as project_module
 
 CAPTURE_REVISION = 'rendered-carousel-v4-activation-prime-stable-identity'
 BACKGROUND_ASSET_CAPTURE_REVISION = 'observed-background-dom-asset-v1'
-BACKGROUND_BATCH_LIMIT = 6
+BACKGROUND_COMMENT_ASSET_REVISION = 'observed-background-comment-asset-v1'
+BACKGROUND_VIDEO_TRANSCRIPT_REVISION = 'observed-background-video-transcript-v1'
+BACKGROUND_BATCH_LIMIT = 8
 
 
 def background_media_allowed(binding):
@@ -54,8 +57,27 @@ def _sniff_image_extension(raw_bytes, content_type=''):
     raise bridge.BridgeError('MEDIA_IDENTITY_UNCONFIRMED')
 
 
-def _select_observed_slide_image(state):
-    """Select one decoded, visible, allowlisted content image URL from active slide DOM."""
+def _is_content_xhscdn_image_url(url):
+    if not isinstance(url, str) or not url or not public_media.allowed_url(url):
+        return False
+    parsed = urlparse(url)
+    host = (parsed.hostname or '').lower()
+    if not (host == 'xhscdn.com' or host.endswith('.xhscdn.com')):
+        return False
+    if host.startswith('picasso-static.') or '/fe-platform/' in parsed.path:
+        return False
+    return True
+
+
+def _select_observed_slide_image(state, *, allow_unloaded_dom_src=False):
+    """Select one allowlisted content image URL from active slide DOM.
+
+    Prefers decoded visible images. In background observed-DOM asset mode only
+    (allow_unloaded_dom_src=True), if Chrome deferred lazy-decoding an offscreen
+    <img> (complete=false, naturalWidth=0) AND the slide has NO <video>, accept
+    the live DOM-rendered *.xhscdn.com src/attributeSrc; actual image bytes are
+    still strictly verified on download.
+    """
     evidence = state.get('mediaEvidence', {})
     candidates = []
     for item in evidence.get('images', []):
@@ -71,14 +93,73 @@ def _select_observed_slide_image(state):
         host = (urlparse(src).hostname or '').lower()
         is_ui_icon = host.startswith('picasso-static.') or '/fe-platform/' in urlparse(src).path
         candidates.append((is_ui_icon, -(w * h), src, w, h))
-    if not candidates:
+    if candidates:
+        candidates.sort()
+        _, _, src, w, h = candidates[0]
+        return src, w, h, False
+    if not allow_unloaded_dom_src:
         raise bridge.BridgeError('MEDIA_IDENTITY_UNCONFIRMED')
-    candidates.sort()
-    _, _, src, w, h = candidates[0]
-    return src, w, h
+    # Never bypass video or mixed LIVE-photo slides with an unloaded <img> fallback.
+    if evidence.get('videos'):
+        raise bridge.BridgeError('MEDIA_EMPTY_OR_UNLOADED')
+    if (evidence.get('root', {}).get('visible') is False
+            or evidence.get('activeSlide', {}).get('visible') is False):
+        raise bridge.BridgeError('MEDIA_EMPTY_OR_UNLOADED')
+    lazy_candidates = []
+    for idx, item in enumerate(evidence.get('images', [])):
+        if item.get('visible') is False:
+            continue
+        for candidate_url in (item.get('src') or '', item.get('attributeSrc') or ''):
+            if _is_content_xhscdn_image_url(candidate_url):
+                w = int(item.get('naturalWidth') or 0)
+                h = int(item.get('naturalHeight') or 0)
+                lazy_candidates.append((-(w * h), idx, candidate_url, w, h))
+                break
+    if not lazy_candidates:
+        raise bridge.BridgeError('MEDIA_EMPTY_OR_UNLOADED')
+    lazy_candidates.sort()
+    _, _, src, w, h = lazy_candidates[0]
+    return src, w, h, True
 
 
-def _download_observed_cdn_image(url, out_dir, position, *, opener=None):
+def _can_extract_background_lazy_image(state):
+    """Return True iff an unloaded background slide exposes a verifiable xhscdn content image without video."""
+    try:
+        _select_observed_slide_image(state, allow_unloaded_dom_src=True)
+        return True
+    except bridge.BridgeError:
+        return False
+
+
+def _cdn_url_timestamp_age_seconds(url):
+    """Return conservative age in seconds of a signed XHS CDN timestamp prefix, or None if absent.
+
+    XHS CDN URLs carry /<YYYYMMDDHHMM>/<32-hex>/... in China Standard Time (UTC+8).
+    To avoid false-negative ACCESS_STOP decisions, return the smaller (more recent)
+    age across UTC+8 and UTC interpretations.
+    """
+    if not isinstance(url, str):
+        return None
+    parsed = urlparse(url)
+    host = (parsed.hostname or '').lower()
+    if not (host == 'xhscdn.com' or host.endswith('.xhscdn.com')):
+        return None
+    m = re.match(r'^/(\d{12})/[a-fA-F0-9]{32}/', parsed.path)
+    if not m:
+        return None
+    stamp = m.group(1)
+    try:
+        naive = datetime.strptime(stamp, '%Y%m%d%H%M')
+    except ValueError:
+        return None
+    now_utc = datetime.now(timezone.utc)
+    cst = timezone(timedelta(hours=8))
+    age_cst = (now_utc - naive.replace(tzinfo=cst)).total_seconds()
+    age_utc = (now_utc - naive.replace(tzinfo=timezone.utc)).total_seconds()
+    return min(age_cst, age_utc)
+
+
+def _download_observed_cdn_image(url, out_dir, position, *, opener=None, filename_prefix=None, allow_expired_archive=False):
     """Credential-free, allowlisted public CDN download of a live DOM-observed image URL."""
     if not public_media.allowed_url(url):
         raise bridge.BridgeError('MEDIA_IDENTITY_UNCONFIRMED')
@@ -86,7 +167,8 @@ def _download_observed_cdn_image(url, out_dir, position, *, opener=None):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
-    partial = out_dir / f'{position:03d}-{stamp}.{uuid.uuid4().hex}.part'
+    prefix = filename_prefix if filename_prefix is not None else f'{position:03d}'
+    partial = out_dir / f'{prefix}-{stamp}.{uuid.uuid4().hex}.part'
     maximum = public_media.LIMITS['image']
     try:
         req = Request(
@@ -116,7 +198,7 @@ def _download_observed_cdn_image(url, out_dir, position, *, opener=None):
                 chunks.append(chunk)
             raw = b''.join(chunks)
         ext, detected_mime = _sniff_image_extension(raw, content_type)
-        out = out_dir / f'{position:03d}-{stamp}{ext}'
+        out = out_dir / f'{prefix}-{stamp}{ext}'
         with open(partial, 'wb') as stream:
             os.chmod(partial, 0o600)
             stream.write(raw)
@@ -124,6 +206,10 @@ def _download_observed_cdn_image(url, out_dir, position, *, opener=None):
         sha = hashlib.sha256(raw).hexdigest()
         return out, sha, len(raw), content_type or detected_mime
     except HTTPError as exc:
+        if allow_expired_archive and exc.code in {403, 404}:
+            age_s = _cdn_url_timestamp_age_seconds(url)
+            if age_s is not None and age_s > 5400:
+                raise bridge.BridgeError('MEDIA_CDN_URL_EXPIRED') from None
         if exc.code in {401, 403, 429, 461, 471}:
             raise bridge.BridgeError('ACCESS_STOP') from None
         raise bridge.BridgeError('MEDIA_EMPTY_OR_UNLOADED') from None
@@ -211,8 +297,8 @@ def capture_background_assets(project, binding, task_id, positions, driver=None,
                         expectedCount=state['count'],
                     )
                     after = None
-                    for _ in range(4):
-                        time.sleep(0.5)
+                    for _ in range(3):
+                        time.sleep(0.35)
                         cand = driver.call('media_state', b, 'detail', expectedPath=expected)
                         if cand.get('index') == position - 1 and cand.get('count') == state['count']:
                             after = cand
@@ -222,9 +308,22 @@ def capture_background_assets(project, binding, task_id, positions, driver=None,
                         raise bridge.BridgeError('MEDIA_SELECTION_UNCONFIRMED')
                 else:
                     after = state
-                if after.get('kind') == 'empty_or_unloaded' or after.get('mediaStatus') == 'empty_or_unloaded':
-                    raise bridge.BridgeError('MEDIA_EMPTY_OR_UNLOADED')
-                identity = assert_media_stable(project, note, position, after, after, 'background-asset')
+                is_lazy_unloaded = (after.get('kind') == 'empty_or_unloaded'
+                                    or after.get('mediaStatus') == 'empty_or_unloaded')
+                if is_lazy_unloaded:
+                    asset_url, nat_w, nat_h, deferred_decode = _select_observed_slide_image(
+                        after, allow_unloaded_dom_src=True
+                    )
+                    identity = {
+                        'index': after['index'],
+                        'count': after['count'],
+                        'kind': 'image',
+                        'assets': [stable_asset_identity(asset_url)],
+                        'dom_decode_deferred_background': True,
+                    }
+                else:
+                    deferred_decode = False
+                    identity = assert_media_stable(project, note, position, after, after, 'background-asset')
                 verified = bridge.verify_tab(driver, b, 'detail')
                 if verified.get('page') != b['tabs']['detail']['page'] or bridge.target_path(urlparse(verified.get('url', '')).path) != expected:
                     raise bridge.BridgeError('TARGET_MISMATCH')
@@ -240,7 +339,7 @@ def capture_background_assets(project, binding, task_id, positions, driver=None,
                     'verified_at': bridge.legacy.now(),
                     'visual_verification_required': True,
                 }
-                if after.get('kind') == 'video':
+                if not is_lazy_unloaded and after.get('kind') == 'video':
                     record = {
                         'position': position,
                         'count': after['count'],
@@ -257,7 +356,10 @@ def capture_background_assets(project, binding, task_id, positions, driver=None,
                     }
                     records.append(record)
                     continue
-                asset_url, nat_w, nat_h = _select_observed_slide_image(after)
+                if not is_lazy_unloaded:
+                    asset_url, nat_w, nat_h, deferred_decode = _select_observed_slide_image(
+                        after, allow_unloaded_dom_src=False
+                    )
                 out, sha, byte_len, mime = _download_observed_cdn_image(asset_url, out_dir, position, opener=opener)
                 record = {
                     'position': position,
@@ -270,6 +372,7 @@ def capture_background_assets(project, binding, task_id, positions, driver=None,
                     'natural_width': nat_w,
                     'natural_height': nat_h,
                     'source_asset_url': asset_url,
+                    'dom_decode_deferred_background': deferred_decode,
                     'url': verified['url'],
                     'observed_at': bridge.legacy.now(),
                     'reviewed': False,
@@ -635,7 +738,8 @@ def collect_inventory(db, binding, task, driver):
     else:
         state=capture(db.path,binding,task['id'],[],driver)
     if state.get('kind')=='empty_or_unloaded' or state.get('mediaStatus')=='empty_or_unloaded':
-        raise bridge.BridgeError('MEDIA_EMPTY_OR_UNLOADED')
+        if not (use_background_assets and _can_extract_background_lazy_image(state)):
+            raise bridge.BridgeError('MEDIA_EMPTY_OR_UNLOADED')
     existing={r[0]:json.loads(r[1]) for r in db.db.execute('SELECT media_key,body FROM media_inventory WHERE note_id=?',(note,))}
     states={r[0]:r[1] for r in db.db.execute('SELECT media_key,state FROM media_inventory WHERE note_id=?',(note,))}
     def usable(key,record):
@@ -700,10 +804,460 @@ BACKGROUND_MEDIA_VISIBILITY_FAULTS = {
     'TARGET_VISIBILITY_UNCONFIRMED',
     'SCREENSHOT_TARGET_NOT_VISIBLE',
 }
+BACKGROUND_MEDIA_RECOVERABLE_FAULTS = BACKGROUND_MEDIA_VISIBILITY_FAULTS | {'MEDIA_EMPTY_OR_UNLOADED'}
+
+
+def _is_real_comment_image_url(url):
+    if not _is_content_xhscdn_image_url(url):
+        return False
+    parsed = urlparse(url)
+    return '/comment/' in parsed.path
+
+
+def _collect_note_comment_image_candidates(project, db, note_id):
+    """Gather the newest observed non-emoji /comment/ image URLs for a note."""
+    candidates = {}
+    # 1. Start from media_inventory rows (populated by xhs_rounds when comments are stored).
+    rows = db.db.execute(
+        "SELECT media_key, kind, body, state FROM media_inventory WHERE note_id=? AND media_key LIKE 'comment:%'",
+        (note_id,),
+    ).fetchall()
+    for row in rows:
+        key = row['media_key']
+        body = json.loads(row['body'])
+        url = body.get('source_asset_url') or body.get('media') or ''
+        if not _is_real_comment_image_url(url):
+            continue
+        parts = key.split(':')
+        cid = body.get('commentId') or body.get('comment_id') or (parts[1] if len(parts) >= 3 else '')
+        idx = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 1
+        candidates[key] = {
+            'media_key': key,
+            'comment_id': cid,
+            'image_index': idx,
+            'url': url,
+            'source_snapshot': body.get('source') or body.get('source_snapshot') or '',
+            'comment_context': body.get('comment_context') or {},
+            'mtime': 0.0,
+            'existing_state': row['state'],
+            'existing_body': body,
+        }
+    # 2. Scan raw comment snapshots for this note in chronological order so newest signed URLs win.
+    raw_dir = Path(project) / 'bridge' / 'raw'
+    if raw_dir.is_dir():
+        note_hashes = []
+        for trow in db.db.execute("SELECT payload FROM tasks WHERE kind='native'"):
+            tp = json.loads(trow['payload'])
+            if tp.get('target') == note_id and tp.get('stage') in {'roots', 'replies'}:
+                note_hashes.extend((tp.get('bridge') or {}).get('hashes') or [])
+        seen_files = set()
+        raw_files = []
+        for h in note_hashes:
+            fp = raw_dir / f'{h}.json'
+            if fp.is_file() and fp not in seen_files:
+                seen_files.add(fp)
+                raw_files.append(fp)
+        raw_files.sort(key=lambda p: p.stat().st_mtime)
+        for fp in raw_files:
+            try:
+                data = json.loads(fp.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            results = data.get('results')
+            if not isinstance(results, list):
+                continue
+            mtime = fp.stat().st_mtime
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                cid = item.get('commentId') or item.get('comment_id') or ''
+                imgs = item.get('images') or []
+                if not isinstance(imgs, list):
+                    continue
+                ctx = {
+                    'comment_id': cid,
+                    'author': item.get('author') or '',
+                    'author_href_raw': item.get('authorHrefRaw') or '',
+                    'text': str(item.get('text') or '')[:1000],
+                    'time': item.get('time') or '',
+                    'is_reply': bool(item.get('is_reply')),
+                    'parent_comment_id': item.get('parentCommentId') or '',
+                    'reply_to': item.get('reply_to') or '',
+                }
+                for idx, u in enumerate(imgs, 1):
+                    if not _is_real_comment_image_url(u):
+                        continue
+                    key = f'comment:{cid or fp.stem}:{idx}'
+                    prev = candidates.get(key)
+                    if prev is None or mtime >= prev['mtime']:
+                        candidates[key] = {
+                            'media_key': key,
+                            'comment_id': cid,
+                            'image_index': idx,
+                            'url': u,
+                            'source_snapshot': str(fp),
+                            'comment_context': ctx,
+                            'mtime': mtime,
+                            'existing_state': prev['existing_state'] if prev else 'uninspected',
+                            'existing_body': prev['existing_body'] if prev else {},
+                        }
+    return sorted(candidates.values(), key=lambda c: c['media_key'])
+
+
+def collect_background_comment_images(project, binding, note_id, *, max_images=24, opener=None):
+    """Acquire non-emoji observed comment images under account lease; never marks images reviewed."""
+    import xhs_rounds as rounds
+    if not re.fullmatch(r'[a-f0-9]{24}', note_id or ''):
+        raise bridge.BridgeError('MEDIA_TASK_REQUIRED')
+    project = Path(project).resolve()
+    b = bridge.load_binding(project, binding)
+    if not background_media_allowed(b):
+        raise bridge.BridgeError('MEDIA_ACTIVATION_UNCONFIRMED')
+    out_dir = project / 'bridge' / 'comment-media' / note_id
+    captured = []
+    reused = []
+    expired = []
+    skipped_reviewed = []
+    with bridge.lease(project, b) as keys:
+        try:
+            db = project_module.Project(project)
+            try:
+                rounds.schema(db)
+                candidates = _collect_note_comment_image_candidates(project, db, note_id)
+                for cand in candidates:
+                    key = cand['media_key']
+                    ex_state = cand['existing_state']
+                    ex_body = cand['existing_body']
+                    ex_file = Path(ex_body.get('file', '')) if ex_body.get('file') else None
+                    intact = bool(
+                        ex_file and ex_file.is_file() and ex_body.get('sha256')
+                        and hashlib.sha256(ex_file.read_bytes()).hexdigest() == ex_body['sha256']
+                    )
+                    if ex_state == 'reviewed' and intact:
+                        skipped_reviewed.append(key)
+                        continue
+                    if ex_state == 'captured_unreviewed' and intact:
+                        reused.append({'media_key': key, 'file': str(ex_file), 'sha256': ex_body['sha256']})
+                        continue
+                    if len(captured) >= max_images:
+                        continue
+                    prefix = f"{cand['comment_id'] or 'c'}-{cand['image_index']:02d}"
+                    try:
+                        out, sha, byte_len, mime = _download_observed_cdn_image(
+                            cand['url'], out_dir, cand['image_index'],
+                            opener=opener, filename_prefix=prefix, allow_expired_archive=True,
+                        )
+                    except bridge.BridgeError as exc:
+                        if exc.code == 'MEDIA_CDN_URL_EXPIRED':
+                            expired.append({
+                                'media_key': key,
+                                'comment_id': cand['comment_id'],
+                                'image_index': cand['image_index'],
+                                'url': cand['url'],
+                                'reason': 'expired_signed_cdn_url_needs_fresh_roots',
+                            })
+                            continue
+                        raise
+                    record = {
+                        'media_key': key,
+                        'note_id': note_id,
+                        'comment_id': cand['comment_id'],
+                        'image_index': cand['image_index'],
+                        'position': cand['image_index'],
+                        'kind': 'comment_image',
+                        'file': str(out),
+                        'sha256': sha,
+                        'bytes': byte_len,
+                        'content_type': mime,
+                        'source_asset_url': cand['url'],
+                        'source_snapshot': cand['source_snapshot'],
+                        'comment_context': cand['comment_context'],
+                        'observed_at': bridge.legacy.now(),
+                        'reviewed': False,
+                        'capture_revision': BACKGROUND_COMMENT_ASSET_REVISION,
+                        'acquisition_mode': 'background_observed_comment_asset',
+                        'observed_context': {
+                            'capture_revision': BACKGROUND_COMMENT_ASSET_REVISION,
+                            'acquisition_mode': 'background_observed_comment_asset',
+                            'windowFocusRequested': False,
+                            'account_uid': b['account_uid'],
+                            'context_id': b['context_id'],
+                            'target_note_id': note_id,
+                            'verified_at': bridge.legacy.now(),
+                            'visual_verification_required': True,
+                        },
+                        'visual_verification_required': True,
+                    }
+                    out.with_suffix('.json').write_text(json.dumps(record, ensure_ascii=False, indent=2))
+                    db.db.execute(
+                        'INSERT OR REPLACE INTO media_inventory VALUES(?,?,?,?,?)',
+                        (note_id, key, 'comment_image', rounds.packed(record), 'captured_unreviewed'),
+                    )
+                    captured.append(record)
+                db.db.commit()
+                # Attach a snapshot reference to the note's images task if present so review receipts have bridge.hashes.
+                snapshot_id = None
+                if captured:
+                    row = db.db.execute(
+                        "SELECT id, payload FROM tasks WHERE kind='native' AND json_extract(payload,'$.stage')='images' AND json_extract(payload,'$.target')=?",
+                        (note_id,),
+                    ).fetchone()
+                    if row:
+                        img_task = db.task(row['id'])
+                        snap_url = ''
+                        try:
+                            snap_url = bridge.observed_url(db.path, img_task)
+                        except bridge.BridgeError:
+                            snap_url = f'https://www.xiaohongshu.com/explore/{note_id}'
+                        snap = {
+                            'url': snap_url,
+                            'comment_media_captures': captured,
+                            'captured_comment_keys': [r['media_key'] for r in captured],
+                            'acquisition_mode': 'background_observed_comment_asset',
+                            'comment_media_scan_complete': not bool(expired),
+                        }
+                        snapshot_id = bridge.store_capture(db, img_task, snap).get('snapshot')
+            finally:
+                db.close()
+            return {
+                'note_id': note_id,
+                'captured': captured,
+                'captured_count': len(captured),
+                'reused': reused,
+                'expired': expired,
+                'skipped_reviewed': skipped_reviewed,
+                'snapshot': snapshot_id,
+                'analysis_required': bool(captured or reused),
+                'acquisition_mode': 'background_observed_comment_asset',
+            }
+        except Exception as exc:
+            bridge.save_failure(project, binding, b, exc, keys)
+            raise
+
+
+def _sniff_video_extension(raw_bytes, content_type=''):
+    if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) < 12:
+        raise bridge.BridgeError('MEDIA_EMPTY_OR_UNLOADED')
+    head = bytes(raw_bytes[:32])
+    if 'text/html' in (content_type or '').lower() or head.lstrip().startswith((b'<html', b'<!DOC', b'<!doc', b'<HTML')):
+        raise bridge.BridgeError('ACCESS_STOP')
+    if b'ftyp' in head[:16]:
+        return '.mp4', 'video/mp4'
+    if head.startswith(b'FLV'):
+        return '.flv', 'video/x-flv'
+    if head.startswith(b'\x1a\x45\xdf\xa3'):
+        return '.mkv', 'video/x-matroska'
+    if 'video/' in (content_type or '').lower() or 'octet-stream' in (content_type or '').lower():
+        return '.mp4', content_type or 'video/mp4'
+    raise bridge.BridgeError('MEDIA_IDENTITY_UNCONFIRMED')
+
+
+def _find_observed_video_urls(project, db, note_id):
+    """Find allowlisted public *.xhscdn.com video stream URLs in captured note snapshots."""
+    raw_dir = Path(project) / 'bridge' / 'raw'
+    if not raw_dir.is_dir():
+        return []
+    hashes = []
+    for row in db.db.execute("SELECT payload FROM tasks WHERE kind='native'"):
+        tp = json.loads(row['payload'])
+        if tp.get('target') == note_id and tp.get('stage') in {'body', 'video'}:
+            hashes.extend((tp.get('bridge') or {}).get('hashes') or [])
+    urls = []
+    raw_files = [raw_dir / f'{h}.json' for h in dict.fromkeys(hashes) if (raw_dir / f'{h}.json').is_file()]
+    raw_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for fp in raw_files:
+        try:
+            data = json.loads(fp.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        for stream in data.get('videoStreams') or []:
+            if isinstance(stream, dict):
+                for u in [stream.get('master_url'), stream.get('url')] + list(stream.get('backup_urls') or []):
+                    if isinstance(u, str) and public_media.allowed_url(u) and u not in urls:
+                        urls.append(u)
+            elif isinstance(stream, str) and public_media.allowed_url(stream) and stream not in urls:
+                urls.append(stream)
+        for item in public_media.extract_media(data, fp):
+            if item.get('kind') == 'video':
+                for u in [item.get('observed_url')] + list(item.get('alternatives') or []):
+                    if isinstance(u, str) and public_media.allowed_url(u) and u not in urls:
+                        urls.append(u)
+    return urls
+
+
+def _download_observed_cdn_video(url, out_dir, *, opener=None):
+    """Credential-free, allowlisted public CDN download of a DOM-observed video stream."""
+    if not public_media.allowed_url(url):
+        raise bridge.BridgeError('MEDIA_IDENTITY_UNCONFIRMED')
+    open_url = opener or build_opener(public_media.ObservedRedirects()).open
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    partial = out_dir / f'video-{stamp}.{uuid.uuid4().hex}.part'
+    maximum = public_media.LIMITS['video']
+    try:
+        req = Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Accept': '*/*'}, method='GET')
+        with open_url(req, timeout=60) as response:
+            final = response.geturl() if hasattr(response, 'geturl') else url
+            if not public_media.allowed_url(final):
+                raise bridge.BridgeError('MEDIA_IDENTITY_UNCONFIRMED')
+            content_type = (response.headers.get('Content-Type', '') if hasattr(response, 'headers') else '').lower()
+            if 'text/html' in content_type:
+                raise bridge.BridgeError('ACCESS_STOP')
+            length_hdr = response.headers.get('Content-Length') if hasattr(response, 'headers') else None
+            if length_hdr and str(length_hdr).isdigit() and int(length_hdr) > maximum:
+                raise bridge.BridgeError('MEDIA_IDENTITY_UNCONFIRMED')
+            hasher = hashlib.sha256()
+            total = 0
+            head_buf = bytearray()
+            with open(partial, 'wb') as stream:
+                os.chmod(partial, 0o600)
+                while True:
+                    chunk = response.read(min(1024 * 1024, maximum - total + 1))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > maximum:
+                        raise bridge.BridgeError('MEDIA_IDENTITY_UNCONFIRMED')
+                    if len(head_buf) < 64:
+                        head_buf.extend(chunk[:64 - len(head_buf)])
+                    hasher.update(chunk)
+                    stream.write(chunk)
+        ext, detected_mime = _sniff_video_extension(bytes(head_buf), content_type)
+        out = out_dir / f'video-{stamp}{ext}'
+        os.replace(partial, out)
+        return out, hasher.hexdigest(), total, content_type or detected_mime
+    except HTTPError as exc:
+        if exc.code in {403, 404}:
+            age_s = _cdn_url_timestamp_age_seconds(url)
+            if age_s is not None and age_s > 5400:
+                raise bridge.BridgeError('MEDIA_CDN_URL_EXPIRED') from None
+        if exc.code in {401, 403, 429, 461, 471}:
+            raise bridge.BridgeError('ACCESS_STOP') from None
+        raise bridge.BridgeError('MEDIA_EMPTY_OR_UNLOADED') from None
+    except (URLError, OSError, ValueError, public_media.MediaError):
+        raise bridge.BridgeError('MEDIA_EMPTY_OR_UNLOADED') from None
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def collect_and_transcribe_video(project, binding, note_id, *, video_url='', ffmpeg=None, whisper=None,
+                                 model=None, cpu=False, extract_frames=True, opener=None, runner=subprocess.run):
+    """Acquire an observed public video under lease and transcribe offline via local ffmpeg + whisper-cli."""
+    import xhs_rounds as rounds
+    if not re.fullmatch(r'[a-f0-9]{24}', note_id or ''):
+        raise bridge.BridgeError('MEDIA_TASK_REQUIRED')
+    if not (ffmpeg and whisper and model and Path(model).is_file()):
+        raise bridge.BridgeError('LOCAL_WHISPER_REQUIRED')
+    project = Path(project).resolve()
+    b = bridge.load_binding(project, binding)
+    if not background_media_allowed(b):
+        raise bridge.BridgeError('MEDIA_ACTIVATION_UNCONFIRMED')
+    out_dir = project / 'bridge' / 'media' / note_id
+    db = project_module.Project(project)
+    try:
+        rounds.schema(db)
+        urls = [video_url] if (video_url and public_media.allowed_url(video_url)) else _find_observed_video_urls(project, db, note_id)
+    finally:
+        db.close()
+    if not urls:
+        raise bridge.BridgeError('VIDEO_STREAM_URL_UNAVAILABLE')
+    chosen_url = urls[0]
+    with bridge.lease(project, b) as keys:
+        try:
+            video_file, video_sha, byte_len, mime = _download_observed_cdn_video(chosen_url, out_dir, opener=opener)
+        except Exception as exc:
+            if getattr(exc, 'code', '') != 'MEDIA_CDN_URL_EXPIRED':
+                bridge.save_failure(project, binding, b, exc, keys)
+            raise
+    # Offline local audio extraction + Whisper transcription + optional keyframe capture (outside network lease).
+    wav_file = video_file.with_suffix('.wav')
+    whisper_prefix = video_file.with_suffix('.whisper')
+    runner(
+        [str(ffmpeg), '-nostdin', '-y', '-i', str(video_file), '-vn', '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', str(wav_file)],
+        check=True, capture_output=True, timeout=600,
+    )
+    whisper_args = [str(whisper), '-m', str(model), '-l', 'zh', '-f', str(wav_file), '-oj', '-osrt']
+    if cpu:
+        whisper_args.append('-ng')
+    whisper_args.extend(['-of', str(whisper_prefix)])
+    runner(whisper_args, check=True, capture_output=True, timeout=7200)
+    raw_whisper = json.loads(Path(str(whisper_prefix) + '.json').read_text(encoding='utf-8'))
+    segments = public_media.normalize_whisper(raw_whisper)
+    full_text = '\n'.join(seg['text'].strip() for seg in segments if seg.get('text', '').strip())
+    duration = max((float(seg['end']) for seg in segments if isinstance(seg.get('end'), (int, float))), default=0.0)
+    keyframes = []
+    if extract_frames:
+        kf_dir = out_dir / 'keyframes'
+        kf_dir.mkdir(parents=True, exist_ok=True)
+        timestamps = [0.5] if duration <= 3.0 else [round(duration * r, 2) for r in (0.1, 0.35, 0.65, 0.9)]
+        for i, ts in enumerate(timestamps, 1):
+            kf_path = kf_dir / f'keyframe-{i:02d}.jpg'
+            try:
+                runner(
+                    [str(ffmpeg), '-nostdin', '-y', '-ss', str(ts), '-i', str(video_file), '-frames:v', '1', '-q:v', '3', str(kf_path)],
+                    check=True, capture_output=True, timeout=120,
+                )
+                if kf_path.is_file() and kf_path.stat().st_size > 0:
+                    keyframes.append(str(kf_path))
+            except (OSError, subprocess.SubprocessError):
+                pass
+    transcript_path = video_file.with_suffix('.transcript.json')
+    transcript_payload = {
+        'note_id': note_id,
+        'video_file': str(video_file),
+        'video_sha256': video_sha,
+        'source_asset_url': chosen_url,
+        'method': 'local_whisper_cpp',
+        'model_path': str(Path(model).resolve()),
+        'duration_seconds': duration,
+        'segments': segments,
+        'full_text': full_text,
+        'keyframes': keyframes,
+        'review_status': 'pending',
+        'medical_attribution_verified': False,
+        'critical_words_require_original_check': True,
+        'created_at': bridge.legacy.now(),
+    }
+    transcript_path.write_text(json.dumps(transcript_payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    transcript_sha = hashlib.sha256(transcript_path.read_bytes()).hexdigest()
+    record = {
+        'position': 1,
+        'count': 1,
+        'kind': 'video',
+        'file': str(video_file),
+        'sha256': video_sha,
+        'bytes': byte_len,
+        'content_type': mime,
+        'source_asset_url': chosen_url,
+        'transcript_file': str(transcript_path),
+        'transcript_sha256': transcript_sha,
+        'srt_file': str(Path(str(whisper_prefix) + '.srt')),
+        'keyframes': keyframes,
+        'duration_seconds': duration,
+        'segments_count': len(segments),
+        'full_text_preview': full_text[:400],
+        'observed_at': bridge.legacy.now(),
+        'reviewed': False,
+        'capture_revision': BACKGROUND_VIDEO_TRANSCRIPT_REVISION,
+        'acquisition_mode': 'background_observed_video_local_whisper',
+        'visual_verification_required': True,
+    }
+    db = project_module.Project(project)
+    try:
+        rounds.schema(db)
+        db.db.execute(
+            'INSERT OR REPLACE INTO media_inventory VALUES(?,?,?,?,?)',
+            (note_id, 'video:1', 'video', rounds.packed(record), 'captured_unreviewed'),
+        )
+        db.db.commit()
+    finally:
+        db.close()
+    return record
 
 
 def verify_background_fix(project, binding, task_id, basis, driver=None):
-    """One bounded probe per xhs_bridge_media.py version for a visibility-held images task."""
+    """One bounded probe per xhs_bridge_media.py version for a visibility/lazy-load-held images task."""
     if not isinstance(basis, str) or not basis.strip():
         raise bridge.BridgeError('REPAIR_BASIS_REQUIRED')
     project = Path(project).resolve()
@@ -718,7 +1272,7 @@ def verify_background_fix(project, binding, task_id, basis, driver=None):
             raise bridge.BridgeError('MEDIA_TASK_REQUIRED')
         pr = p.setdefault('bridge', {})
         fault = pr.get('fault') or {}
-        if fault.get('code') not in BACKGROUND_MEDIA_VISIBILITY_FAULTS:
+        if fault.get('code') not in BACKGROUND_MEDIA_RECOVERABLE_FAULTS:
             raise bridge.BridgeError('LOCAL_VISIBILITY_FAULT_REQUIRED')
         version = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         probes = pr.setdefault('media_repair_probes', {})
@@ -760,18 +1314,52 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', required=True)
     parser.add_argument('--binding', required=True)
-    parser.add_argument('--task', required=True)
+    parser.add_argument('--task', default='')
+    parser.add_argument('--note', default='', help='24-hex note_id for --comment-images or --transcribe-video.')
     parser.add_argument('--positions', nargs='*', type=int, default=[])
     parser.add_argument('--background-assets', action='store_true',
                         help='Use non-focus-stealing background observed-DOM CDN image capture (requires background_text_collection=true on binding).')
+    parser.add_argument('--comment-images', action='store_true',
+                        help='Acquire non-emoji observed comment images for --note (or --task target) under account lease.')
+    parser.add_argument('--max-images', type=int, default=24)
+    parser.add_argument('--transcribe-video', action='store_true',
+                        help='Download observed video stream under lease and transcribe offline via local ffmpeg + whisper-cli.')
+    parser.add_argument('--video-url', default='')
+    parser.add_argument('--ffmpeg', default='')
+    parser.add_argument('--whisper', default='')
+    parser.add_argument('--whisper-model', default='')
+    parser.add_argument('--cpu', action='store_true')
     parser.add_argument('--verify-background-fix', action='store_true',
-                        help='Run one bounded background observed-DOM capture probe for a visibility-held images task.')
+                        help='Run one bounded background observed-DOM capture probe for a visibility/lazy-load-held images task.')
     parser.add_argument('--basis', default='', help='Audit basis for --verify-background-fix.')
     parser.add_argument('--continue-local-empty', action='store_true',
                         help='Keep a verified mixed LIVE/image warmup gap and continue only later explicitly requested positions; never marks media read.')
     args = parser.parse_args()
     try:
-        if args.verify_background_fix:
+        if args.comment_images:
+            note_id = args.note
+            if not note_id and args.task:
+                db = project_module.Project(Path(args.project).resolve())
+                try:
+                    note_id = db.task(args.task)['payload']['target']
+                finally:
+                    db.close()
+            print(json.dumps(collect_background_comment_images(
+                args.project, args.binding, note_id, max_images=args.max_images
+            ), ensure_ascii=False))
+        elif args.transcribe_video:
+            note_id = args.note
+            if not note_id and args.task:
+                db = project_module.Project(Path(args.project).resolve())
+                try:
+                    note_id = db.task(args.task)['payload']['target']
+                finally:
+                    db.close()
+            print(json.dumps(collect_and_transcribe_video(
+                args.project, args.binding, note_id, video_url=args.video_url,
+                ffmpeg=args.ffmpeg, whisper=args.whisper, model=args.whisper_model, cpu=args.cpu,
+            ), ensure_ascii=False))
+        elif args.verify_background_fix:
             print(json.dumps(verify_background_fix(args.project, args.binding, args.task, args.basis), ensure_ascii=False))
         elif args.background_assets:
             print(json.dumps(capture_background_assets(args.project, args.binding, args.task, args.positions), ensure_ascii=False))
