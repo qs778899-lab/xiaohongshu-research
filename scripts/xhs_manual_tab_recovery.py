@@ -789,7 +789,16 @@ def validated_probe(probe_ref):
     capture=check_pointer(probe['capture'])
     nr.require(note_id(capture['url']),'MANUAL_NOTE_CONTENT_REQUIRED')
     require_capture(capture,probe['binding'],proof_args(capture['url']))
-    nr.require(note_id(capture['url']) in {note_id(c['url']) for c in search['cards']},'MANUAL_NOTE_NOT_IN_SEARCH')
+    if probe.get('prior_grant') and probe.get('prior_web_validation'):
+        wv_ref=probe['prior_web_validation']
+        wv_file=Path(wv_ref['file']).resolve()
+        bridge_root=(Path(attempt['project']).resolve()/'bridge').resolve()
+        nr.require(wv_file.is_relative_to(bridge_root),'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
+        wv_snap=check_pointer(wv_ref)
+        nr.require(note_id(wv_snap.get('url',''))==note_id(capture['url']),'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
+        require_capture(wv_snap,probe['binding'],proof_args(capture['url']))
+    else:
+        nr.require(note_id(capture['url']) in {note_id(c['url']) for c in search['cards']},'MANUAL_NOTE_NOT_IN_SEARCH')
     original=parent.get('tabs',{}).get('detail',{}).get('navigation_intent',{}).get('url')
     excluded=note_id(original) if original else None
     nr.require(probe.get('excluded_note_id')==excluded and note_id(capture['url']) not in excluded_notes(parent),
@@ -818,7 +827,30 @@ def recheck(project,name):
         if slot.get('window_id') is None:
             slot['window_id']=old['authority']['tabs'][role]['window_id']
     nr.require(authority(b)==old['authority'],'MANUAL_AUTHORITY_CHANGED')
-    nr.require(proof_args(b['tabs']['detail']['last_url'])==proof_args(capture['url']),'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
+    last_url=b['tabs']['detail']['last_url']
+    prior_web_val=None
+    if proof_args(last_url)==proof_args(capture['url']):
+        target_url=capture['url']
+    else:
+        last_nid=note_id(last_url)
+        wv=b.get('web_validation') if isinstance(b.get('web_validation'),dict) else {}
+        snap_str=wv.get('snapshot')
+        parent_excl=set(excluded_notes(check_pointer(attempt['parent'])))|set(b.get('manual_excluded_note_ids',[]))
+        nr.require(bool(last_nid) and last_nid not in parent_excl
+                   and wv.get('target')==last_nid
+                   and wv.get('uid')==b['account_uid']
+                   and wv.get('context_id')==b['context_id']
+                   and isinstance(snap_str,str) and bool(snap_str),
+                   'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
+        snap_path=Path(snap_str).resolve()
+        nr.require(snap_path.is_relative_to((project/'bridge').resolve()) and snap_path.is_file(),
+                   'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
+        snap_data,_=nr.read_json(snap_path)
+        nr.require(proof_args(snap_data.get('url',''))==proof_args(last_url),
+                   'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
+        require_capture(snap_data,b,proof_args(last_url))
+        prior_web_val=pointer(snap_path)
+        target_url=last_url
     b['tabs']['search']=b['tabs']['detail']
     key=xp.digest({'prior':old_ref,'code':code_fingerprint()})
     root=Path(old_ref['file']).parent/'rechecks'/key;root.mkdir(parents=True,exist_ok=True)
@@ -826,17 +858,19 @@ def recheck(project,name):
         nr.require(nr.current_stops(keys)==old['stops']==attempt['stops'],'MANUAL_STOP_CHANGED')
         nr.require(not (root/'attempt.json').exists(),'MANUAL_RECHECK_ALREADY_ATTEMPTED')
         evidence(root/'attempt.json',{'at':xp.legacy.now(),'prior_grant':old_ref,
-                 'code_fingerprint':code_fingerprint(),'scope':'same_normal_note_read_only_no_navigation'})
+                 'code_fingerprint':code_fingerprint(),'scope':'same_normal_note_read_only_no_navigation',
+                 **({'prior_web_validation':prior_web_val} if prior_web_val else {})})
         driver=bridge.Driver(b['runtime'])
         try:
             meta=bridge.verify_tab(driver,b,'detail');evidence(root/'metadata.json',meta)
-            args=proof_args(capture['url'])
+            args=proof_args(target_url)
             actual=driver.call('capture',b,'detail',**args);require_capture(actual,b,args)
             ref=evidence(root/'actual-note.json',actual)
             nr.require(nr.current_stops(keys)==old['stops'],'MANUAL_STOP_CHANGED')
             probe={'kind':KIND,'at':xp.legacy.now(),'binding':b,'inspection':previous['inspection'],
                    'capture':ref,'excluded_note_id':previous.get('excluded_note_id'),
-                   'collection_permitted':False,'prior_grant':old_ref,'stops_unchanged':True}
+                   'collection_permitted':False,'prior_grant':old_ref,'stops_unchanged':True,
+                   **({'prior_web_validation':prior_web_val} if prior_web_val else {})}
             evidence(root/'note-probe.json',probe)
             return {'probe':str(root/'note-probe.json'),'capture':ref,'collection_permitted':False}
         except Exception as exc:

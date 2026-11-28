@@ -747,6 +747,53 @@ class ManualTabTests(unittest.TestCase):
         with self.assertRaisesRegex(bridge.BridgeError,'MANUAL_AUTHORITY_CHANGED'):
             m.recheck(self.p,'manual')
 
+    def test_recheck_supports_progressed_verified_normal_note_and_attests(self):
+        result,b=self.create_grant_fixture()
+        later_id='a'*24
+        later_url=f'https://www.xiaohongshu.com/explore/{later_id}'
+        later_cap={'stage':'body','url':later_url,'uid':b['account_uid'],'title':'Later normal note',
+                   'body':'Actual verified normal note body','authors':[{'name':'Student','url':f'https://www.xiaohongshu.com/user/profile/{"7"*24}'}]}
+        snap=self.p/'bridge'/'raw'/'later-normal.json';snap.parent.mkdir(parents=True,exist_ok=True)
+        snap.write_text(json.dumps(later_cap,ensure_ascii=False))
+        b['tabs']['detail']['last_url']=later_url
+        b['tabs']['search']['last_url']=later_url
+        b['web_validation']={'at':'2026-11-29T02:00:00+00:00','target':later_id,'snapshot':str(snap),
+                             'context_id':b['context_id'],'uid':b['account_uid']}
+        bridge.save_binding(self.p,'manual',b)
+        calls=[]
+        class Driver:
+            def __init__(self,*args):pass
+            def close(self):pass
+            def call(self,action,*args,**kwargs):
+                calls.append(action)
+                if action in {'metadata','identity'}:
+                    return {'page':'A'*32,'url':later_url,'uid':b['account_uid']}
+                if action=='capture':return later_cap
+                raise AssertionError(action)
+        @contextlib.contextmanager
+        def lock(*args):yield ['k']
+        with patch.object(bridge,'Driver',Driver),patch.object(m.nr,'locked_stops',lock),patch.object(m.nr,'current_stops',return_value=self.stops):
+            checked=m.recheck(self.p,'manual')
+            self.assertEqual(calls,['metadata','identity','capture'])
+            self.assertFalse(checked['collection_permitted'])
+            rev=self.put('recheck-review.json',{'reader':'gemini','reviewed':True,'body_read':True,
+                                                'capture_sha256':checked['capture']['sha256'],
+                                                'summary':'Read later normal note after validator upgrade',
+                                                'positions':['/title','/body','/authors'],
+                                                'comments_read':False,'media_read':False})
+            attested=m.attest(checked['probe'],rev,'manual-rechecked')
+            self.assertEqual(attested['state'],'ready')
+            self.assertEqual(attested['binding'],'manual-rechecked')
+
+    def test_recheck_rejects_progressed_note_without_verified_snapshot(self):
+        _,b=self.create_grant_fixture()
+        later_url=f'https://www.xiaohongshu.com/explore/{"b"*24}'
+        b['tabs']['detail']['last_url']=later_url
+        b['tabs']['search']['last_url']=later_url
+        bridge.save_binding(self.p,'manual',b)
+        with self.assertRaisesRegex(bridge.BridgeError,'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED'):
+            m.recheck(self.p,'manual')
+
     def test_author_profile_is_identity_only_and_cannot_validate_research_access_alone(self):
         author_url='https://www.xiaohongshu.com/user/profile/'+'5'*24+'?xsec_token=synthetic&xsec_source=pc_user'
         self.url=author_url
