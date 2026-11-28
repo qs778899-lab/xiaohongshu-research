@@ -370,6 +370,28 @@ export function inspectDom(opts) {
   const targetPath=p=>p.replace(/^\/user\/profile\/[a-f0-9]{24}\/([a-f0-9]{24})\/?$/, '/explore/$1').replace(/^\/search_result\/([a-f0-9]{24})\/?$/, '/explore/$1').replace(/\/$/,'');
   if (opts.expectedPath && targetPath(u.pathname) !== targetPath(opts.expectedPath)) return {error:'TARGET_MISMATCH'};
   if (opts.query && u.searchParams.get('keyword') !== opts.query) return {error:'QUERY_MISMATCH'};
+  const isAiSearch = opts.stage==='search' && /^\/search_result_ai\/?$/.test(u.pathname);
+  const detectEmptyAuthorProfile = () => {
+    if (opts.stage !== 'author') return null;
+    const loadingVis = [...document.querySelectorAll('.loading,.loading-container,[aria-busy="true"]')].some(visible);
+    if (loadingVis) return null;
+    const header = document.querySelector?.('.user-info,.user-basic,.info-part,.user-name,.user-nickname');
+    if (!header || !visible(header)) return null;
+    const container = document.querySelector?.('.user-page,#userPageContainer,.feeds-tab-container,.main-content,main') || document.body;
+    if (!container) return null;
+    const emptyNodes = [...container.querySelectorAll('.empty-container,.user-empty,.no-notes,.empty-text,.empty-state,.empty,p,div,span')]
+      .filter(visible)
+      .map(e => text(e))
+      .filter(s => s && s.length <= 120);
+    let reason = '';
+    for (const s of emptyNodes) {
+      if (/用户已注销|账号已注销|该账号已注销/.test(s)) { reason = 'account_deactivated'; break; }
+      if (/私密账号|该用户已设置私密|笔记已隐藏|仅自己可见/.test(s)) { reason = 'private_or_hidden_profile'; break; }
+      if (/还没有发布(?:过)?笔记|还没有任何笔记|TA还没有发布|暂无笔记|暂无内容|还没有内容/.test(s)) { reason = 'no_public_notes'; break; }
+    }
+    if (!reason) return null;
+    return {reason, headerText: text(header).slice(0, 200), container};
+  };
   if(opts.backgroundText===true && ['body','roots','replies','search','author'].includes(opts.stage)) {
     // Page Visibility and CSS/layout readiness are different facts. Background
     // text may be read offscreen, but hidden/zero-sized content is not ready.
@@ -389,58 +411,135 @@ export function inspectDom(opts) {
       return true;
     };
     const listingScope=opts.stage==='search' || opts.stage==='author';
-    const selection=listingScope ? selectResults() : null;
-    const content=listingScope ? (selection?.scope?.closest?.('.search-layout__main,.search-layout') || selection?.scope) :
-      document.querySelector('.note-detail-mask,.note-detail-container,.note-container');
-    if(!viewportReady || !laidOut(content,listingScope) || listingScope &&
-        (!laidOut(selection?.scope,true) || !laidOut(selection?.scroller) ||
-         !(selection.scroller.clientWidth>0 && selection.scroller.clientHeight>0)))return {error:'CONTENT_LOADING'};
-    let layoutUnsettled=false;
-    if(listingScope) {
-      // A positive overflow height alone does not prove the site's masonry
-      // positioning has finished. Reuse the diagnostic's actual note wrappers.
-      const cards=[],seen=new Set(),wrappers=new Set();let visited=0;
-      for(const link of selection.scope.querySelectorAll('a[href]')) {
-        if(cards.length>=6 || visited++>=96)break;
-        let url;try{url=new URL(link.href,location.href);}catch{continue;}
-        const id=url.origin==='https://www.xiaohongshu.com' &&
-          url.pathname.match(/^\/(?:explore|search_result|user\/profile\/[a-f0-9]{24})\/([a-f0-9]{24})\/?$/)?.[1];
-        if(!id || seen.has(id))continue;
-        const card=link.closest?.('section.note-item,.note-item');
-        if(!card || wrappers.has(card) || !selection.scope.contains(card) || !laidOut(card))continue;
-        const rect=card.getBoundingClientRect(),style=getComputedStyle(card);
-        if(![rect.x,rect.y,rect.width,rect.height].every(Number.isFinite) || rect.width<=0 || rect.height<=0)continue;
-        cards.push({x:rect.x,y:rect.y,width:rect.width,height:rect.height,
-          absolute:style.position==='absolute' && style.transform==='none'});seen.add(id);wrappers.add(card);
-      }
-      if(cards.length>=3 && cards.every(card=>card.absolute)) {
-        const left=Math.max(...cards.map(card=>card.x)),top=Math.max(...cards.map(card=>card.y));
-        const right=Math.min(...cards.map(card=>card.x+card.width)),bottom=Math.min(...cards.map(card=>card.y+card.height));
-        const sameOrigin=cards.every(card=>Math.abs(card.x-cards[0].x)<=1 && Math.abs(card.y-cards[0].y)<=1);
-        const stacked=right-left>=Math.min(...cards.map(card=>card.width))*.95 &&
-          bottom-top>=Math.min(...cards.map(card=>card.height))*.95;
-        if(sameOrigin || stacked) {
-          if(opts.allowUnsettledPage1===true && opts.backgroundText===true && opts.stage==='search' && !opts.guardOnly) {
-            layoutUnsettled=true;
-          } else {
-            return {error:'BACKGROUND_LAYOUT_UNSETTLED'};
+    const emptyAuthor=opts.stage==='author' && !opts.guardOnly ? detectEmptyAuthorProfile() : null;
+    if (emptyAuthor && viewportReady && laidOut(emptyAuthor.container, true)) {
+      opts._emptyAuthor = emptyAuthor;
+    } else if (isAiSearch && !opts.guardOnly) {
+      const aiRoot = selectResults()?.scope || document.querySelector?.('[class*="search-ai"],[class*="ai-search"],.search-layout__main,.search-layout,main,#app');
+      if (!viewportReady || !laidOut(aiRoot, true)) return {error:'CONTENT_LOADING'};
+    } else {
+      const selection=listingScope ? selectResults() : null;
+      const content=listingScope ? (selection?.scope?.closest?.('.search-layout__main,.search-layout') || selection?.scope) :
+        document.querySelector('.note-detail-mask,.note-detail-container,.note-container');
+      if(!viewportReady || !laidOut(content,listingScope) || listingScope &&
+          (!laidOut(selection?.scope,true) || !laidOut(selection?.scroller) ||
+           !(selection.scroller.clientWidth>0 && selection.scroller.clientHeight>0)))return {error:'CONTENT_LOADING'};
+      let layoutUnsettled=false;
+      if(listingScope) {
+        // A positive overflow height alone does not prove the site's masonry
+        // positioning has finished. Reuse the diagnostic's actual note wrappers.
+        const cards=[],seen=new Set(),wrappers=new Set();let visited=0;
+        for(const link of selection.scope.querySelectorAll('a[href]')) {
+          if(cards.length>=6 || visited++>=96)break;
+          let url;try{url=new URL(link.href,location.href);}catch{continue;}
+          const id=url.origin==='https://www.xiaohongshu.com' &&
+            url.pathname.match(/^\/(?:explore|search_result|user\/profile\/[a-f0-9]{24})\/([a-f0-9]{24})\/?$/)?.[1];
+          if(!id || seen.has(id))continue;
+          const card=link.closest?.('section.note-item,.note-item');
+          if(!card || wrappers.has(card) || !selection.scope.contains(card) || !laidOut(card))continue;
+          const rect=card.getBoundingClientRect(),style=getComputedStyle(card);
+          if(![rect.x,rect.y,rect.width,rect.height].every(Number.isFinite) || rect.width<=0 || rect.height<=0)continue;
+          cards.push({x:rect.x,y:rect.y,width:rect.width,height:rect.height,
+            absolute:style.position==='absolute' && style.transform==='none'});seen.add(id);wrappers.add(card);
+        }
+        if(cards.length>=3 && cards.every(card=>card.absolute)) {
+          const left=Math.max(...cards.map(card=>card.x)),top=Math.max(...cards.map(card=>card.y));
+          const right=Math.min(...cards.map(card=>card.x+card.width)),bottom=Math.min(...cards.map(card=>card.y+card.height));
+          const sameOrigin=cards.every(card=>Math.abs(card.x-cards[0].x)<=1 && Math.abs(card.y-cards[0].y)<=1);
+          const stacked=right-left>=Math.min(...cards.map(card=>card.width))*.95 &&
+            bottom-top>=Math.min(...cards.map(card=>card.height))*.95;
+          if(sameOrigin || stacked) {
+            if(opts.allowUnsettledPage1===true && opts.backgroundText===true && opts.stage==='search' && !opts.guardOnly) {
+              layoutUnsettled=true;
+            } else {
+              return {error:'BACKGROUND_LAYOUT_UNSETTLED'};
+            }
           }
         }
       }
+      opts._layoutUnsettled=layoutUnsettled;
     }
-    opts._layoutUnsettled=layoutUnsettled;
   }
   if (opts.guardOnly) return {uid, url:location.href, visible:!document.hidden};
+  const emptyAuthor = opts._emptyAuthor || (opts.stage==='author' && !selectResults() ? detectEmptyAuthorProfile() : null);
+  if (emptyAuthor) {
+    const sc = document.scrollingElement;
+    return {
+      url:location.href, uid, stage:opts.stage, title:'', body:'', cards:[], media:[], selected:[], authors:[],
+      position:{scrollTop:sc?.scrollTop || 0, scrollHeight:sc?.scrollHeight || 0, viewportHeight:sc?.clientHeight || 0,
+        firstNoteId:null, lastNoteId:null, uniqueNoteCount:0, loading:false},
+      sortControls:[], endSignals:[emptyAuthor.reason], explicitEnd:true,
+      emptyProfile:true, emptyProfileReason:emptyAuthor.reason, profileHeaderText:emptyAuthor.headerText,
+      visible:!document.hidden,
+    };
+  }
   const listing=opts.stage==='search' || opts.stage==='author';
   const chosen=listing ? selectResults() : null;
-  if(listing && !chosen)return {error:'CONTENT_LOADING'};
-  const scope = listing ? (chosen.scope.closest?.('.search-layout__main,.search-layout') || chosen.scope) :
-    document.querySelector('.note-detail-mask,.note-detail-container,.note-container');
+  if(listing && !chosen && !isAiSearch)return {error:'CONTENT_LOADING'};
+  const scope = isAiSearch
+    ? (chosen?.scope?.closest?.('.search-layout__main,.search-layout') || chosen?.scope || document.querySelector?.('[class*="search-ai"],[class*="ai-search"],.search-layout__main,.search-layout,main,#app'))
+    : (listing ? (chosen.scope.closest?.('.search-layout__main,.search-layout') || chosen.scope) :
+      document.querySelector('.note-detail-mask,.note-detail-container,.note-container'));
   if (!scope) return {error:'CONTENT_LOADING'};
   if(listing && [...scope.querySelectorAll('.loading,.loading-container')].some(visible))return {error:'CONTENT_LOADING'};
-  const links = [...scope.querySelectorAll('a[href]')].filter(visible).map(e => ({url:e.href,text:text(e)}))
-    .filter(e => /^https:\/\/www\.xiaohongshu\.com\/(?:explore|search_result|user\/profile\/[a-f0-9]{24})\/[a-f0-9]{24}/.test(e.url));
-  const cards = [...new Map(links.map(x => [x.url,x])).values()];
+  const noteLinkRe = /^https:\/\/www\.xiaohongshu\.com\/(?:explore|search_result|user\/profile\/[a-f0-9]{24})\/[a-f0-9]{24}/;
+  const rawLinks = [...scope.querySelectorAll('a[href]')].filter(visible)
+    .filter(e => noteLinkRe.test(e.href || ''));
+  const cardMap = new Map();
+  const isCountBadge = s => /^(?:\d+(?:\.\d+)?[万千wWkK]?\+?|评论|赞|收藏|\s)*$/.test(s || '');
+  for (const el of rawLinks) {
+    const url = el.href;
+    const rawText = text(el);
+    const cls = String(el.className || '');
+    const wrapper = el.closest?.('section.note-item,.note-item') || null;
+    const isTitleLink = /(?:^|\s)title(?:\s|$)/.test(cls) || !!el.querySelector?.('.title');
+    let entry = cardMap.get(url);
+    if (!entry) {
+      let titleText = '';
+      let author = '';
+      let authorUrl = '';
+      let likeText = '';
+      let commentText = '';
+      let isVideo = false;
+      if (wrapper && typeof wrapper.querySelector === 'function') {
+        titleText = text(wrapper.querySelector('a.title, .footer .title, .title'));
+        const authorEl = wrapper.querySelector('.author .name, .author-wrapper .name, a.author');
+        author = text(authorEl);
+        const authorLink = wrapper.querySelector('a[href*="/user/profile/"]');
+        authorUrl = authorLink?.href || '';
+        likeText = text(wrapper.querySelector('.like-wrapper .count, .like .count, [class*="like"] .count'));
+        commentText = text(wrapper.querySelector('.comment-wrapper .count, .chat-wrapper .count, [class*="comment"] .count'));
+        isVideo = !!(wrapper.querySelector('.play-icon, [class*="play-icon"], [class*="video-icon"], svg[class*="play"]'));
+      }
+      const chosenText = titleText || rawText;
+      entry = {
+        url,
+        text: chosenText,
+        ...(titleText ? {title: titleText} : {}),
+        ...(author ? {author} : {}),
+        ...(authorUrl ? {authorUrl} : {}),
+        ...(likeText ? {likeText} : {}),
+        ...(commentText ? {commentText} : {}),
+        ...(isVideo ? {isVideo: true} : {}),
+        _hasExplicitTitle: Boolean(titleText || (isTitleLink && rawText)),
+      };
+      cardMap.set(url, entry);
+    } else {
+      if (isTitleLink && rawText) {
+        entry.text = rawText;
+        entry.title = rawText;
+        entry._hasExplicitTitle = true;
+      } else if (!entry._hasExplicitTitle && rawText) {
+        if (!entry.text || (isCountBadge(entry.text) && !isCountBadge(rawText)) || (!isCountBadge(rawText) && rawText.length > entry.text.length)) {
+          entry.text = rawText;
+        }
+      }
+      if (!entry.commentText && isCountBadge(rawText) && /\d/.test(rawText) && rawText !== entry.text) {
+        entry.commentText = rawText;
+      }
+    }
+  }
+  const cards = [...cardMap.values()].map(({_hasExplicitTitle, ...rest}) => rest);
   const ends = [...scope.querySelectorAll('.end-container,.list-end,.no-more,.end')]
     .filter(visible).map(text);
   const selected = [...document.querySelectorAll('.filter-container .active,.filter-panel .active,[aria-checked="true"]')]
@@ -454,19 +553,76 @@ export function inspectDom(opts) {
   const authors = opts.stage==='body' ? [...scope.querySelectorAll('.author a[href*="/user/profile/"],.author-wrapper a[href*="/user/profile/"]')]
     .filter(e=>!e.closest('.comments-container,.comment-item,.comment-item-sub,.reply-container'))
     .map(e=>({url:e.href,name:text(e)})) : [];
+  let videoStreams = [];
+  let videoDuration = null;
+  if (opts.stage === 'body') {
+    try {
+      const nidMatch = targetPath(u.pathname).match(/^\/explore\/([a-f0-9]{24})$/);
+      const nid = nidMatch?.[1];
+      const detailMap = typeof window !== 'undefined' ? window.__INITIAL_STATE__?.note?.noteDetailMap : null;
+      const noteObj = nid && detailMap ? (detailMap[nid]?.note || detailMap[nid]?.noteCard || detailMap[nid]) : null;
+      const vid = noteObj?.video;
+      if (vid && typeof vid === 'object') {
+        const dur = Number(vid.capa?.duration ?? vid.media?.video?.duration ?? vid.duration ?? 0);
+        if (Number.isFinite(dur) && dur > 0) videoDuration = dur;
+        const allowCdn = value => {
+          if (typeof value !== 'string' || !value) return false;
+          try {
+            const pu = new URL(value);
+            return (pu.protocol === 'https:' || pu.protocol === 'http:') && !pu.username && !pu.password &&
+              /(?:^|\.)xhscdn\.com$/i.test(pu.hostname || '');
+          } catch { return false; }
+        };
+        const rawStreams = [];
+        for (const container of [vid.media, vid.media_v2]) {
+          const st = container?.stream;
+          if (!st || typeof st !== 'object') continue;
+          for (const group of Object.values(st)) {
+            if (!Array.isArray(group)) continue;
+            for (const s of group) {
+              if (!s || typeof s !== 'object') continue;
+              const master = s.masterUrl || s.master_url || '';
+              const backups = (Array.isArray(s.backupUrls || s.backup_urls) ? (s.backupUrls || s.backup_urls) : []).filter(allowCdn);
+              if (!allowCdn(master) && !backups.length) continue;
+              rawStreams.push({
+                master_url: allowCdn(master) ? master : backups[0],
+                backup_urls: backups.slice(0, 3),
+                width: Number(s.width) || 0,
+                height: Number(s.height) || 0,
+                audio_channels: Number(s.audioChannels ?? s.audio_channels ?? 0) || 0,
+                video_codec: String(s.videoCodec || s.video_codec || '').slice(0, 32),
+                format: String(s.format || '').slice(0, 16),
+              });
+            }
+          }
+        }
+        rawStreams.sort((a, b) => (b.audio_channels > 0) - (a.audio_channels > 0) || (b.width * b.height) - (a.width * a.height));
+        const seenUrls = new Set();
+        for (const s of rawStreams) {
+          if (seenUrls.has(s.master_url)) continue;
+          seenUrls.add(s.master_url);
+          videoStreams.push(s);
+          if (videoStreams.length >= 6) break;
+        }
+      }
+    } catch {}
+  }
+  const aiSummary = isAiSearch ? text(scope).slice(0, 4000) : '';
   let position=null;
   if(opts.stage==='search' || opts.stage==='author') {
     const selectedRoot=selectResults();
-    if(!selectedRoot)return {error:'CONTENT_LOADING'};
-    const {scroller}=selectedRoot;
+    if(!selectedRoot && !isAiSearch)return {error:'CONTENT_LOADING'};
+    const scroller = selectedRoot?.scroller || document.scrollingElement || {scrollTop:0, scrollHeight:0, clientHeight:0};
     const ids=cards.map(c=>c.url.match(/\/([a-f0-9]{24})(?:\?|$)/)?.[1]).filter(Boolean);
-    position={scrollTop:scroller.scrollTop,scrollHeight:scroller.scrollHeight,viewportHeight:scroller.clientHeight,
+    position={scrollTop:scroller.scrollTop || 0,scrollHeight:scroller.scrollHeight || 0,viewportHeight:scroller.clientHeight || 0,
       firstNoteId:ids[0] || null,lastNoteId:ids.at(-1) || null,uniqueNoteCount:new Set(ids).size,
       loading:false};
   }
   return {url:location.href,uid,stage:opts.stage,title,body,cards,media,selected,authors,
     position,sortControls,
-    endSignals:ends,explicitEnd:ends.some(s=>/^(?:-\s*THE END\s*-|没有更多了?|已显示全部|到底了)$/.test(s)),
+    ...(videoStreams.length ? {videoStreams, ...(videoDuration !== null ? {videoDuration} : {})} : {}),
+    ...(isAiSearch ? {aiSearchRoute:true, aiSummary} : {}),
+    endSignals:ends,explicitEnd:isAiSearch ? true : ends.some(s=>/^(?:-\s*THE END\s*-|没有更多了?|已显示全部|到底了)$/.test(s)),
     ...(opts._layoutUnsettled?{layoutUnsettledPage1Only:true}:{}),
     visible:!document.hidden};
 }
@@ -999,8 +1155,14 @@ export function advanceDom(opts) {
   const checked = GUARD(opts);
   if (checked.error) return checked;
   const visible = e => !!e.getClientRects().length;
-  if (opts.sort) {
-    const labels = {general:'综合',latest:'最新',popular:'最多点赞',most_commented:'最多评论'};
+  if (opts.sort || opts.noteType || opts.timeWindow) {
+    const sortLabels = {general:'综合',latest:'最新',popular:'最多点赞',most_commented:'最多评论'};
+    const noteTypeLabels = {image:'图文',video:'视频',all:'不限'};
+    const timeWindowLabels = {day:'一天内',week:'一周内',half_year:'半年内',all:'不限'};
+    const isSort = Boolean(opts.sort);
+    const targetLabel = isSort
+      ? sortLabels[opts.sort]
+      : (opts.noteType ? noteTypeLabels[opts.noteType] : timeWindowLabels[opts.timeWindow]);
     const panels = [...document.querySelectorAll('.filter-container,.filter-panel')].filter(visible);
     const panel = panels[0];
     if (!panel) {
@@ -1009,13 +1171,20 @@ export function advanceDom(opts) {
       if (!leaf) return {error:'SORT_CONTROL_UNAVAILABLE'};
       leaf.click();return {action:'filter_opened'};
     }
-    const choices = [...panel.querySelectorAll('span,div,button')].filter(e=>visible(e) && e.innerText?.trim()===labels[opts.sort]);
+    if (!targetLabel) return {error:'SORT_CONTROL_UNAVAILABLE'};
+    const choices = [...panel.querySelectorAll('span,div,button')].filter(e=>visible(e) && e.innerText?.trim()===targetLabel);
     const leaf = choices.find(e=>!choices.some(c=>c!==e && e.contains(c)));
-    if (!leaf || !labels[opts.sort]) return {error:'SORT_CONTROL_UNAVAILABLE'};
+    if (!leaf) return {error:'SORT_CONTROL_UNAVAILABLE'};
     const selected=[...panel.querySelectorAll('.active,[aria-checked="true"]')]
-      .some(e=>visible(e) && e.innerText?.trim()===labels[opts.sort]);
-    if(selected)return {action:'sort_already_selected',sort:opts.sort};
-    leaf.click();return {action:'sort_clicked',sort:opts.sort};
+      .some(e=>visible(e) && e.innerText?.trim()===targetLabel);
+    if(isSort) {
+      if(selected)return {action:'sort_already_selected',sort:opts.sort};
+      leaf.click();return {action:'sort_clicked',sort:opts.sort};
+    }
+    const filterKey = opts.noteType ? 'noteType' : 'timeWindow';
+    const filterValue = opts.noteType || opts.timeWindow;
+    if(selected)return {action:'filter_already_selected',filter:filterKey,value:filterValue,label:targetLabel};
+    leaf.click();return {action:'filter_clicked',filter:filterKey,value:filterValue,label:targetLabel};
   }
   if (opts.stage==='search') {
     const panel=[...document.querySelectorAll('.filter-panel')].find(visible);
@@ -1758,7 +1927,7 @@ async function main(cfg) {
     if (cfg.action==='capture') return await evaluateOnce(`(${domSource(inspectDom)})(${JSON.stringify(args)})`);
     if (cfg.action==='advance') {
       const source=domSource(advanceDom).replace('GUARD(opts)',`(${domSource(inspectDom)})({...opts,guardOnly:true})`);
-      return await evaluateOnce(`(${source})(${JSON.stringify({...args,sort:cfg.sort,resumeTop:cfg.resumeTop,anchor:cfg.anchor,dismissFilters:cfg.dismissFilters})})`);
+      return await evaluateOnce(`(${source})(${JSON.stringify({...args,sort:cfg.sort,noteType:cfg.noteType,timeWindow:cfg.timeWindow,resumeTop:cfg.resumeTop,anchor:cfg.anchor,dismissFilters:cfg.dismissFilters})})`);
     }
     publicUrl(cfg.url);
     const noteId=value=>new URL(value).pathname.match(/^\/(?:explore|search_result|user\/profile\/[a-f0-9]{24})\/([a-f0-9]{24})\/?$/)?.[1];

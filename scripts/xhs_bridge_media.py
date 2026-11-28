@@ -1278,6 +1278,9 @@ def verify_background_fix(project, binding, task_id, basis, driver=None):
         probes = pr.setdefault('media_repair_probes', {})
         if version in probes:
             raise bridge.BridgeError('REPAIR_PROBE_ALREADY_USED')
+        # Verify lease/STOP authority before consuming this version's single repair probe.
+        with bridge.lease(project, b):
+            pass
         probes[version] = {'at': bridge.legacy.now(), 'basis': basis.strip(), 'prior_fault': fault}
         db.db.execute('UPDATE tasks SET payload=?,updated=? WHERE id=?', (project_module.dumps(p), bridge.legacy.now(), task_id))
         db.db.commit()

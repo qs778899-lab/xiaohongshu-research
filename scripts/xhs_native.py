@@ -148,9 +148,16 @@ def import_manifest(project, manifest_path):
             require(source.is_absolute() and source.is_file() and not source.is_symlink(), "Use explicit existing absolute sources")
         if unit["stage"] == "search":
             require(unit.get("sort") in xp.BROWSER_SORTS, "Search sort must be explicit")
+            if unit.get("note_type") is not None:
+                require(unit["note_type"] in {"image", "video"}, "Invalid search note_type filter")
+            if unit.get("time_window") is not None:
+                require(unit["time_window"] in {"day", "week", "half_year"}, "Invalid search time_window filter")
         if unit["stage"] == "author":
             require(author_uid(unit["target"]), "Author target requires observed public UID; use identity for unknown UID")
-        key = xp.dumps([unit["stage"], unit["target"], unit.get("sort", "")])
+        key_parts = [unit["stage"], unit["target"], unit.get("sort", "")]
+        if unit["stage"] == "search" and (unit.get("note_type") or unit.get("time_window")):
+            key_parts.append({"note_type": unit.get("note_type") or "", "time_window": unit.get("time_window") or ""})
+        key = xp.dumps(key_parts)
         if key not in discovery_by_key:
             row = project.db.execute("SELECT payload FROM tasks WHERE kind='native' AND entity_key=?", (key,)).fetchone()
             discovery_by_key[key] = json.loads(row[0]) if row else {}
@@ -161,7 +168,10 @@ def import_manifest(project, manifest_path):
         sources = [{"archive": a, "sha256": h, "original_path": str(Path(s)),
                     "kind": "legacy_record_not_fresh_collection"}
                    for s in unit["sources"] for a, h in [archive(project, s)]]
-        key = xp.dumps([unit["stage"], unit["target"], unit.get("sort", "")])
+        key_parts = [unit["stage"], unit["target"], unit.get("sort", "")]
+        if unit["stage"] == "search" and (unit.get("note_type") or unit.get("time_window")):
+            key_parts.append({"note_type": unit.get("note_type") or "", "time_window": unit.get("time_window") or ""})
+        key = xp.dumps(key_parts)
         payload = dict(unit, provenance=sources, native_import=True)
         payload.pop("sources")
         payload.update(discovery_by_key[key])
@@ -233,7 +243,8 @@ def validate_url(task, url):
         value = parse_qs(parts.query).get("keyword", [""])[0]
         for _ in range(2):
             value = unquote(value)
-        require(parts.path.rstrip("/") == "/search_result" and value == target, "Search URL does not match query")
+        expected_path = "/search_result_ai" if task["payload"].get("sort") == "ai_search" else "/search_result"
+        require(parts.path.rstrip("/") == expected_path and value == target, "Search URL does not match query")
     elif stage == "author":
         require(parts.path.rstrip("/") == "/user/profile/" + target, "Author URL does not match target")
     elif stage in {"body", "roots", "replies", "images", "video"}:

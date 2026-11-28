@@ -75,6 +75,7 @@ scripts/test_bridge_comment_media_state.mjs
 scripts/test_bridge_comment_pagination.py
 scripts/test_bridge_cursor_observations.py
 scripts/test_bridge_dom.mjs
+scripts/test_bridge_driver_p1.mjs
 scripts/test_bridge_exec_target.mjs
 scripts/test_bridge_fast_mode.mjs
 scripts/test_bridge_guard_reason.py

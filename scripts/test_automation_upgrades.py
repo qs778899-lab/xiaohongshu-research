@@ -305,6 +305,75 @@ class AutomationUpgradesTests(unittest.TestCase):
             identity.associate(uid_c, prof_c)
             self.assertIn(identity.uid_key(uid_c), identity.related_keys(prof_c, uid_c))
 
+    def test_search_filter_slicing_and_ai_search_manifest_and_collect(self):
+        src = self.root / 'src_p1.json'
+        src.write_text('{}', encoding='utf-8')
+        manifest = self.root / 'manifest_p1.json'
+        manifest.write_text(json.dumps({'units': [
+            {'stage': 'search', 'target': 'Synthetic query', 'sort': 'general', 'priority': 50,
+             'sources': [str(src)], 'next': 'Default general'},
+            {'stage': 'search', 'target': 'Synthetic query', 'sort': 'general',
+             'note_type': 'image', 'time_window': 'half_year', 'priority': 50,
+             'sources': [str(src)], 'next': 'Filtered slice'},
+            {'stage': 'search', 'target': 'Synthetic query', 'sort': 'ai_search', 'priority': 50,
+             'sources': [str(src)], 'next': 'AI search route'},
+        ]}), encoding='utf-8')
+        imp = native.import_manifest(self.project, manifest)
+        # All 3 tasks must get distinct task IDs (filter slice must not collide with base general).
+        self.assertEqual(len(set(imp['task_ids'])), 3)
+        t_slice = self.project.task(imp['task_ids'][1])
+        t_ai = self.project.task(imp['task_ids'][2])
+        self.assertEqual(
+            bridge.observed_url(self.project.path, t_ai),
+            'https://www.xiaohongshu.com/search_result_ai?keyword=Synthetic%20query',
+        )
+        native.validate_url(t_ai, 'https://www.xiaohongshu.com/search_result_ai?keyword=Synthetic%20query')
+
+        # Collect filtered slice verifies sort + noteType + timeWindow.
+        search_url = 'https://www.xiaohongshu.com/search_result?keyword=Synthetic%20query&type=51'
+        self.binding['tabs']['search']['last_url'] = search_url
+        bridge.save_binding(self.project.path, 'alpha', self.binding)
+
+        class SliceDriver:
+            def __init__(self):
+                self.selected = ['综合']
+                self.calls = []
+
+            def call(self, action, binding=None, role=None, **fields):
+                self.calls.append((action, fields))
+                page = binding['tabs'][role]['page']
+                if action == 'metadata':
+                    return {'page': page, 'url': search_url, 'windowId': 1}
+                if action == 'identity':
+                    return {'uid': OWN_UID, 'url': search_url, 'visible': False}
+                if action == 'activate':
+                    return {'activated': page, 'windowFocusRequested': False}
+                if action in {'verified_capture', 'capture'}:
+                    return {
+                        'url': search_url, 'uid': OWN_UID, 'stage': 'search', 'page': page,
+                        'cards': [{'url': f'https://www.xiaohongshu.com/explore/{NOTE_ID}', 'text': 'Sliced note'}],
+                        'selected': list(self.selected), 'explicitEnd': True, 'visible': False,
+                        'position': {'scrollTop': 0, 'scrollHeight': 800, 'viewportHeight': 600,
+                                     'firstNoteId': NOTE_ID, 'lastNoteId': NOTE_ID, 'uniqueNoteCount': 1},
+                    }
+                if action == 'advance':
+                    if fields.get('noteType') == 'image':
+                        self.selected.append('图文')
+                        return {'action': 'filter_clicked', 'filter': 'noteType', 'label': '图文'}
+                    if fields.get('timeWindow') == 'half_year':
+                        self.selected.append('半年内')
+                        return {'action': 'filter_clicked', 'filter': 'timeWindow', 'label': '半年内'}
+                    if fields.get('dismissFilters'):
+                        return {'action': 'filter_closed'}
+                raise AssertionError(f'Unexpected {action} {fields}')
+
+        drv = SliceDriver()
+        with patch.object(bridge.time, 'sleep'):
+            res = bridge.collect_one(self.project, self.binding, drv, t_slice, fast_mode=True)
+        snap = json.loads(Path(res['snapshot']).read_text(encoding='utf-8'))
+        self.assertEqual(snap['sortVerification']['filters']['noteType']['label'], '图文')
+        self.assertEqual(snap['sortVerification']['filters']['timeWindow']['label'], '半年内')
+
 
 if __name__ == '__main__':
     unittest.main()

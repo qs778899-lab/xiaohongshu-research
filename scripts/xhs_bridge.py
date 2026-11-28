@@ -29,6 +29,8 @@ import xhs_account_identity as identity
 VERSION = 'xhs-bridge-v1'
 STAGES = {'search', 'body', 'roots', 'replies', 'author', 'images', 'video'}
 SORT_LABELS = {'general': '综合', 'latest': '最新', 'popular': '最多点赞', 'most_commented': '最多评论'}
+NOTE_TYPE_LABELS = {'image': '图文', 'video': '视频'}
+TIME_WINDOW_LABELS = {'day': '一天内', 'week': '一周内', 'half_year': '半年内'}
 
 
 def retry_on_busy(fn, *, max_attempts=10, wait_seconds=1.5, sleep=time.sleep):
@@ -866,7 +868,10 @@ def exact_target_observed_urls(data,stage,target,source_sha256=None):
 
 def observed_url(project,task):
     p=task['payload'];stage=p['stage'];target=p['target']
-    if stage=='search': return 'https://www.xiaohongshu.com/search_result?keyword='+quote(target)+'&type=51'
+    if stage=='search':
+        if p.get('sort')=='ai_search':
+            return 'https://www.xiaohongshu.com/search_result_ai?keyword='+quote(target)
+        return 'https://www.xiaohongshu.com/search_result?keyword='+quote(target)+'&type=51'
     candidates=exact_target_observed_urls({'bridge_url':p.get('bridge_url')},stage,target)
     for source in p.get('provenance',[]):
         archive=Path(project)/source.get('archive','')
@@ -1579,29 +1584,55 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                 if not isinstance(data,dict) or not data.get('cards'):raise
                 unsettled_page1=bool(data.get('layoutUnsettledPage1Only'))
         if stage=='search':
-            label=SORT_LABELS[p['sort']]
-            if unsettled_page1:
-                verified_sort={'label':label,'url':data['url'],'at':legacy.now(),
+            is_ai_search=p.get('sort')=='ai_search'
+            if is_ai_search:
+                verified_sort={'label':'ai_search','url':data['url'],'at':legacy.now(),
                                'selected_before_close':list(data.get('selected',[])),
-                               'verified_before_close':False,
-                               'default_general_unsettled_page1':True}
+                               'verified_before_close':True,'ai_search_route':True}
                 data['sortVerification']=verified_sort
             else:
-                if label not in data.get('selected',[]):
-                    for attempt in range(2):
-                        action=driver.call('advance',b,role,sort=p['sort'],**args)
-                        time.sleep(1)
+                label=SORT_LABELS[p['sort']]
+                note_type=p.get('note_type')
+                time_window=p.get('time_window')
+                if unsettled_page1 and not note_type and not time_window:
+                    verified_sort={'label':label,'url':data['url'],'at':legacy.now(),
+                                   'selected_before_close':list(data.get('selected',[])),
+                                   'verified_before_close':False,
+                                   'default_general_unsettled_page1':True}
+                    data['sortVerification']=verified_sort
+                else:
+                    if label not in data.get('selected',[]):
+                        for attempt in range(2):
+                            action=driver.call('advance',b,role,sort=p['sort'],**args)
+                            time.sleep(1)
+                            data=ready_capture(project,b,driver,role,args,fast_mode=fast_mode)
+                            if label in data.get('selected',[]) or action.get('action')=='sort_clicked':break
+                        if label not in data.get('selected',[]):raise BridgeError('SORT_UNCONFIRMED')
+                    filter_checks={}
+                    for opt_key,opt_val,label_map in (
+                        ('noteType',note_type,NOTE_TYPE_LABELS),
+                        ('timeWindow',time_window,TIME_WINDOW_LABELS),
+                    ):
+                        if not opt_val:continue
+                        if opt_val not in label_map:raise BridgeError('SORT_CONTROL_UNAVAILABLE')
+                        flabel=label_map[opt_val]
+                        if flabel not in data.get('selected',[]):
+                            for attempt in range(2):
+                                action=driver.call('advance',b,role,**{opt_key:opt_val},**args)
+                                time.sleep(1)
+                                data=ready_capture(project,b,driver,role,args,fast_mode=fast_mode)
+                                if flabel in data.get('selected',[]) or action.get('action')=='filter_clicked':break
+                            if flabel not in data.get('selected',[]):raise BridgeError('SORT_UNCONFIRMED')
+                        filter_checks[opt_key]={'value':opt_val,'label':flabel,'verified':True}
+                    verified_sort={'label':label,'url':data['url'],'at':legacy.now(),
+                                   'selected_before_close':list(data.get('selected',[])),
+                                   'verified_before_close':True}
+                    if filter_checks:verified_sort['filters']=filter_checks
+                    dismissed=driver.call('advance',b,role,dismissFilters=True,**args)
+                    if not (fast_mode and isinstance(dismissed,dict) and dismissed.get('action')=='filter_already_closed'):
+                        time.sleep(0.4 if fast_mode else 1)
                         data=ready_capture(project,b,driver,role,args,fast_mode=fast_mode)
-                        if label in data.get('selected',[]) or action.get('action')=='sort_clicked':break
-                    if label not in data.get('selected',[]):raise BridgeError('SORT_UNCONFIRMED')
-                verified_sort={'label':label,'url':data['url'],'at':legacy.now(),
-                               'selected_before_close':list(data.get('selected',[])),
-                               'verified_before_close':True}
-                dismissed=driver.call('advance',b,role,dismissFilters=True,**args)
-                if not (fast_mode and isinstance(dismissed,dict) and dismissed.get('action')=='filter_already_closed'):
-                    time.sleep(0.4 if fast_mode else 1)
-                    data=ready_capture(project,b,driver,role,args,fast_mode=fast_mode)
-                data['sortVerification']=verified_sort
+                    data['sortVerification']=verified_sort
         if stage in {'search','author'} and not unsettled_page1:
             previous_top=p.get('bridge',{}).get('cursor',{}).get('scrollTop',0)
             # Restore only a recorded position; lazy loading can clamp it. Each
@@ -1635,7 +1666,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                     project.db.execute('UPDATE tasks SET payload=?,updated=? WHERE id=?',
                         (xp.dumps(current['payload']),legacy.now(),task['id']));project.db.commit()
                     break
-        if stage in {'search','author'} and not data.get('cards') and not data.get('explicitEnd'):
+        if stage in {'search','author'} and not data.get('cards') and not data.get('explicitEnd') and not data.get('aiSummary'):
             raise BridgeError('CONTENT_LOADING')
         if stage=='body' and not data.get('body') and not data.get('media'):raise BridgeError('CONTENT_LOADING')
     result=store_capture(project,project.task(task['id']),data,count_stall=stage not in {'search','author'})
@@ -1645,7 +1676,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
     if stage in {'roots','replies'}:
         from xhs_browser import merge_browser_progress
         legacy.write_json(shared,merge_browser_progress(prior,{'coverage':data.get('deepCoverage',{}),'data':data.get('results',[])},result['snapshot']))
-    if stage in {'search','author'} and not data.get('layoutUnsettledPage1Only') and (force_advance or not result['awaiting_review']):
+    if stage in {'search','author'} and p.get('sort')!='ai_search' and not data.get('layoutUnsettledPage1Only') and not data.get('explicitEnd') and (force_advance or not result['awaiting_review']):
         # Cards can precede layout. Capture the post-scroll state before another
         # task navigates this shared role, preserving both discoveries and cursor.
         time.sleep(0.4 if fast_mode else 2)
