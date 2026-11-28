@@ -495,7 +495,9 @@ export function inspectDom(opts) {
           const stacked=right-left>=Math.min(...cards.map(card=>card.width))*.95 &&
             bottom-top>=Math.min(...cards.map(card=>card.height))*.95;
           if(sameOrigin || stacked) {
-            if(opts.allowUnsettledPage1===true && opts.backgroundText===true && opts.stage==='search' && !opts.guardOnly) {
+            if(opts.backgroundText===true && !opts.guardOnly && (
+                (opts.allowUnsettledPage1===true && opts.stage==='search') ||
+                (opts.allowUnsettledAuthorPage1===true && opts.stage==='author'))) {
               layoutUnsettled=true;
             } else {
               return {error:'BACKGROUND_LAYOUT_UNSETTLED'};

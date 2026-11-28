@@ -1587,15 +1587,16 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                 thread['prior_capture_source']=old.get('last_snapshot','')
     else:
         unsettled_page1=False
-        can_fallback_page1=(allow_unsettled_page1 and stage=='search' and p.get('sort')=='general'
+        can_fallback_page1=(allow_unsettled_page1 and ((stage=='search' and p.get('sort')=='general') or stage=='author')
                             and args.get('backgroundText') is True and not p.get('bridge',{}).get('hashes'))
         if data is None:
             try:
                 data=ready_capture(project,b,driver,role,args,fast_mode=fast_mode)
             except BridgeError as exc:
                 if exc.code!='BACKGROUND_LAYOUT_UNSETTLED' or not can_fallback_page1:raise
-                data=driver.call('capture',b,role,allowUnsettledPage1=True,**args)
-                if not isinstance(data,dict) or not data.get('cards'):raise
+                fallback_flag={'allowUnsettledAuthorPage1':True} if stage=='author' else {'allowUnsettledPage1':True}
+                data=driver.call('capture',b,role,**fallback_flag,**args)
+                if not isinstance(data,dict) or not (data.get('cards') or data.get('profile')):raise
                 unsettled_page1=bool(data.get('layoutUnsettledPage1Only'))
         if stage=='search':
             is_ai_search=p.get('sort')=='ai_search'
