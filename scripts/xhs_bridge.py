@@ -885,8 +885,6 @@ def observed_url(project,task):
     if stage=='search':
         if p.get('sort')=='ai_search':
             return 'https://www.xiaohongshu.com/search_result_ai?keyword='+quote(target)
-        if p.get('sort')=='users':
-            return 'https://www.xiaohongshu.com/search_result?keyword='+quote(target)+'&type=52'
         return 'https://www.xiaohongshu.com/search_result?keyword='+quote(target)+'&type=51'
     candidates=exact_target_observed_urls({'bridge_url':p.get('bridge_url')},stage,target)
     for source in p.get('provenance',[]):
@@ -1592,13 +1590,15 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
         unsettled_page1=False
         can_fallback_page1=(allow_unsettled_page1 and ((stage=='search' and p.get('sort') in (set(SORT_LABELS)|{'users'})) or stage=='author')
                             and args.get('backgroundText') is True and not p.get('bridge',{}).get('hashes'))
-        def _capture_page():
+        adv_extra={'allowUnsettledPage1':True} if (can_fallback_page1 and stage=='search') else {}
+        def _capture_page(extra=None):
+            cargs={**args,**(extra or {})}
             try:
-                return ready_capture(project,b,driver,role,args,fast_mode=fast_mode),False
+                return ready_capture(project,b,driver,role,cargs,fast_mode=fast_mode),False
             except BridgeError as exc:
                 if exc.code!='BACKGROUND_LAYOUT_UNSETTLED' or not can_fallback_page1:raise
                 fallback_flag={'allowUnsettledAuthorPage1':True} if stage=='author' else {'allowUnsettledPage1':True}
-                cap=driver.call('capture',b,role,**fallback_flag,**args)
+                cap=driver.call('capture',b,role,**fallback_flag,**cargs)
                 if not isinstance(cap,dict) or not (cap.get('cards') or cap.get('profile') or cap.get('users') or cap.get('explicitEnd')):raise
                 return cap,bool(cap.get('layoutUnsettledPage1Only'))
         if data is None:
@@ -1612,11 +1612,12 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                                'verified_before_close':True,'ai_search_route':True}
                 data['sortVerification']=verified_sort
             elif is_user_search:
-                if not data.get('users') and not data.get('explicitEnd'):
-                    action=driver.call('advance',b,role,sort='users',**args)
-                    if isinstance(action,dict) and action.get('action')=='user_tab_clicked':
-                        time.sleep(1)
-                        data,unsettled_page1=_capture_page()
+                action=driver.call('advance',b,role,sort='users',**adv_extra,**args)
+                if isinstance(action,dict) and action.get('action')=='user_tab_clicked':
+                    for _ in range(3):
+                        time.sleep(1.2)
+                        data,unsettled_page1=_capture_page({'userSearch':True})
+                        if data.get('users') or data.get('explicitEnd'):break
                 verified_sort={'label':'users','url':data['url'],'at':legacy.now(),
                                'selected_before_close':list(data.get('selected',[])),
                                'verified_before_close':True,'user_search_route':True}
@@ -1634,7 +1635,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                 else:
                     if label not in data.get('selected',[]):
                         for attempt in range(2):
-                            action=driver.call('advance',b,role,sort=p['sort'],**args)
+                            action=driver.call('advance',b,role,sort=p['sort'],**adv_extra,**args)
                             time.sleep(1)
                             data,unsettled_page1=_capture_page()
                             if label in data.get('selected',[]) or action.get('action')=='sort_clicked':break
@@ -1649,7 +1650,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                         flabel=label_map[opt_val]
                         if flabel not in data.get('selected',[]):
                             for attempt in range(2):
-                                action=driver.call('advance',b,role,**{opt_key:opt_val},**args)
+                                action=driver.call('advance',b,role,**{opt_key:opt_val},**adv_extra,**args)
                                 time.sleep(1)
                                 data,unsettled_page1=_capture_page()
                                 if flabel in data.get('selected',[]) or action.get('action')=='filter_clicked':break
@@ -1659,7 +1660,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                                    'selected_before_close':list(data.get('selected',[])),
                                    'verified_before_close':True}
                     if filter_checks:verified_sort['filters']=filter_checks
-                    dismissed=driver.call('advance',b,role,dismissFilters=True,**args)
+                    dismissed=driver.call('advance',b,role,dismissFilters=True,**adv_extra,**args)
                     if not (fast_mode and isinstance(dismissed,dict) and dismissed.get('action')=='filter_already_closed'):
                         time.sleep(0.4 if fast_mode else 1)
                         data,unsettled_page1=_capture_page()

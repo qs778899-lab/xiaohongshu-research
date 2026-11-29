@@ -397,8 +397,9 @@ export function inspectDom(opts) {
   if (opts.query && u.searchParams.get('keyword') !== opts.query) return {error:'QUERY_MISMATCH'};
   const isAiSearch = opts.stage==='search' && /^\/search_result_ai\/?$/.test(u.pathname);
   const isUserSearch = opts.stage==='search' && /^\/search_result\/?$/.test(u.pathname) && (
+    opts.userSearch === true ||
     u.searchParams.get('type')==='52' ||
-    [...document.querySelectorAll('.channel.active,[class*="channel"][class*="active"],[role="tab"][aria-selected="true"]')]
+    [...document.querySelectorAll('.channel.active,[class*="channel"][class*="active"],[class*="tab"][class*="active"],[role="tab"][aria-selected="true"]')]
       .some(e=>text(e)==='用户'));
   const extractAuthorProfile = () => {
     if (opts.stage !== 'author') return null;
@@ -499,7 +500,7 @@ export function inspectDom(opts) {
           const stacked=right-left>=Math.min(...cards.map(card=>card.width))*.95 &&
             bottom-top>=Math.min(...cards.map(card=>card.height))*.95;
           if(sameOrigin || stacked) {
-            if(opts.backgroundText===true && !opts.guardOnly && (
+            if(opts.backgroundText===true && (
                 (opts.allowUnsettledPage1===true && opts.stage==='search') ||
                 (opts.allowUnsettledAuthorPage1===true && opts.stage==='author'))) {
               layoutUnsettled=true;
@@ -1927,7 +1928,8 @@ async function main(cfg) {
       const args={uid:cfg.uid,stage:cfg.stage,query:cfg.query,expectedPath:cfg.expectedPath,
         ...(cfg.backgroundText===true?{backgroundText:true}:{}),
         ...(cfg.allowUnsettledPage1===true?{allowUnsettledPage1:true}:{}),
-        ...(cfg.allowUnsettledAuthorPage1===true?{allowUnsettledAuthorPage1:true}:{})};
+        ...(cfg.allowUnsettledAuthorPage1===true?{allowUnsettledAuthorPage1:true}:{}),
+        ...(cfg.userSearch===true?{userSearch:true}:{})};
       const data=await evaluateOnce(`(${domSource(inspectDom)})(${JSON.stringify(args)})`);
       if (!data || typeof data!=='object') throw new Error('CAPTURE_UNCONFIRMED');
       if (data.error) throw new Error(data.error);
@@ -1960,7 +1962,8 @@ async function main(cfg) {
     const args={uid:cfg.uid,stage:cfg.stage,query:cfg.query,expectedPath:cfg.expectedPath,
       ...(cfg.backgroundText===true?{backgroundText:true}:{}),
       ...(cfg.allowUnsettledPage1===true?{allowUnsettledPage1:true}:{}),
-      ...(cfg.allowUnsettledAuthorPage1===true?{allowUnsettledAuthorPage1:true}:{})};
+      ...(cfg.allowUnsettledAuthorPage1===true?{allowUnsettledAuthorPage1:true}:{}),
+      ...(cfg.userSearch===true?{userSearch:true}:{})};
     if (cfg.action==='comment_diagnose') {
       if(cfg.stage!=='body' || !/^\/(?:explore|search_result)\/[a-f0-9]{24}\/?$/.test(cfg.expectedPath||''))throw new Error('NOTE_TARGET_REQUIRED');
       return await evaluateOnce(`(()=>{const c=(${domSource(inspectDom)})(${JSON.stringify({...args,guardOnly:true})});if(c.error)return c;return {url:c.url,uid:c.uid,...(${commentStructureDom.toString()})()}})()`);
