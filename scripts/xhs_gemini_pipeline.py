@@ -605,9 +605,9 @@ def _select_sticky_task(rows: list[dict], active_note: str | None, *,
         return rows[0]
     if task_rank:
         rows.sort(key=lambda t: (
+            t.get('turn', 0),
             task_rank.get(t['id'], 10**9),
             STAGE_COLLECT_ORDER.get(t['payload'].get('stage'), 99),
-            t.get('turn', 0),
             t.get('priority', 50),
             t['id'],
         ))
