@@ -1895,7 +1895,8 @@ async function main(cfg) {
     if (cfg.action==='verified_capture') {
       const args={uid:cfg.uid,stage:cfg.stage,query:cfg.query,expectedPath:cfg.expectedPath,
         ...(cfg.backgroundText===true?{backgroundText:true}:{}),
-        ...(cfg.allowUnsettledPage1===true?{allowUnsettledPage1:true}:{})};
+        ...(cfg.allowUnsettledPage1===true?{allowUnsettledPage1:true}:{}),
+        ...(cfg.allowUnsettledAuthorPage1===true?{allowUnsettledAuthorPage1:true}:{})};
       const data=await evaluateOnce(`(${domSource(inspectDom)})(${JSON.stringify(args)})`);
       if (!data || typeof data!=='object') throw new Error('CAPTURE_UNCONFIRMED');
       if (data.error) throw new Error(data.error);
@@ -1927,7 +1928,8 @@ async function main(cfg) {
     }
     const args={uid:cfg.uid,stage:cfg.stage,query:cfg.query,expectedPath:cfg.expectedPath,
       ...(cfg.backgroundText===true?{backgroundText:true}:{}),
-      ...(cfg.allowUnsettledPage1===true?{allowUnsettledPage1:true}:{})};
+      ...(cfg.allowUnsettledPage1===true?{allowUnsettledPage1:true}:{}),
+      ...(cfg.allowUnsettledAuthorPage1===true?{allowUnsettledAuthorPage1:true}:{})};
     if (cfg.action==='comment_diagnose') {
       if(cfg.stage!=='body' || !/^\/(?:explore|search_result)\/[a-f0-9]{24}\/?$/.test(cfg.expectedPath||''))throw new Error('NOTE_TARGET_REQUIRED');
       return await evaluateOnce(`(()=>{const c=(${domSource(inspectDom)})(${JSON.stringify({...args,guardOnly:true})});if(c.error)return c;return {url:c.url,uid:c.uid,...(${commentStructureDom.toString()})()}})()`);
