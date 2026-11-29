@@ -87,7 +87,7 @@ def require_capture(data,b,args):
                    'MANUAL_CAPTURE_FAILED')
         return
     if args['stage']=='search':
-        nr.require(bool(data.get('cards')),'MANUAL_SEARCH_CONTENT_REQUIRED')
+        nr.require(bool(data.get('cards')) or (data.get('userSearchRoute') is True and (bool(data.get('users')) or data.get('explicitEnd') is True)),'MANUAL_SEARCH_CONTENT_REQUIRED')
     else:
         nr.require(not any(data.get(k) for k in ('loginWall','securityBlock','notFound','loading')),
                    'MANUAL_CAPTURE_FAILED')
@@ -137,10 +137,27 @@ def _capture_loaded_page(driver,b,args):
     """Read an already-loaded normal page; tolerate occluded page-1 search layout only."""
     for index in range(RENDER_WAIT_POLLS):
         try:
-            return driver.call('capture',b,'detail',**args)
+            cap=driver.call('capture',b,'detail',**args)
+            if args.get('stage')=='search' and not cap.get('cards'):
+                ucap=driver.call('capture',b,'detail',**args,allowUnsettledPage1=True,userSearch=True)
+                if ucap.get('users') or ucap.get('explicitEnd'):
+                    return ucap
+            return cap
         except bridge.BridgeError as exc:
             if exc.code=='BACKGROUND_LAYOUT_UNSETTLED' and args.get('stage')=='search':
-                return driver.call('capture',b,'detail',**args,allowUnsettledPage1=True)
+                cap=driver.call('capture',b,'detail',**args,allowUnsettledPage1=True)
+                if not cap.get('cards'):
+                    ucap=driver.call('capture',b,'detail',**args,allowUnsettledPage1=True,userSearch=True)
+                    if ucap.get('users') or ucap.get('explicitEnd'):
+                        return ucap
+                return cap
+            if exc.code=='CONTENT_LOADING' and args.get('stage')=='search':
+                try:
+                    ucap=driver.call('capture',b,'detail',**args,allowUnsettledPage1=True,userSearch=True)
+                    if ucap.get('users') or ucap.get('explicitEnd'):
+                        return ucap
+                except bridge.BridgeError:
+                    pass
             if exc.code=='CONTENT_LOADING' and index<RENDER_WAIT_POLLS-1:
                 time.sleep(1)
                 continue
@@ -429,7 +446,7 @@ def probe_search(inspection_file,task_id):
     inspected,_=nr.read_json(inspection_file)
     attempt=check_pointer(inspected['attempt']);loaded=check_pointer(inspected['capture'])
     loaded_args=proof_args(loaded['url'])
-    nr.require(loaded_args['stage'] in {'home','body','author'},'MANUAL_HOME_OR_BODY_INSPECTION_REQUIRED')
+    nr.require(loaded_args['stage'] in {'home','body','author'} or (loaded_args['stage']=='search' and loaded.get('userSearchRoute') is True),'MANUAL_HOME_OR_BODY_INSPECTION_REQUIRED')
     require_capture(loaded,inspected['binding'],loaded_args)
     b=inspected['binding'];root=Path(inspection_file).parent
     db=xp.Project(b['project'])
@@ -483,7 +500,7 @@ def probe_fallback_search(inspection_file,task_id):
     inspected,_=nr.read_json(inspection_file)
     attempt=check_pointer(inspected['attempt']);loaded=check_pointer(inspected['capture'])
     loaded_args=proof_args(loaded['url'])
-    nr.require(loaded_args['stage'] in {'home','body','author'},'MANUAL_HOME_OR_BODY_INSPECTION_REQUIRED')
+    nr.require(loaded_args['stage'] in {'home','body','author'} or (loaded_args['stage']=='search' and loaded.get('userSearchRoute') is True),'MANUAL_HOME_OR_BODY_INSPECTION_REQUIRED')
     require_capture(loaded,inspected['binding'],loaded_args)
     b=inspected['binding'];root=Path(inspection_file).parent
     nr.require(not (root/'search-probe.json').exists(),'MANUAL_SEARCH_ALREADY_SUCCEEDED')
