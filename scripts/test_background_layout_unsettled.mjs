@@ -35,7 +35,7 @@ function read(spec={}) {
       return [];
     }};
   const context={URL,document,location:{href:'https://www.xiaohongshu.com'+(stage==='author'?authorPath:'/search_result/?keyword='+encodeURIComponent(query))},
-    window:{innerWidth:1280,innerHeight:666},getComputedStyle:node=>node.style};
+    window:{innerWidth:1280,innerHeight:666,...(spec.initialState?{__INITIAL_STATE__:spec.initialState}:{})},getComputedStyle:node=>node.style};
   vm.createContext(context);vm.runInContext('const selectResults='+selectResults.toString()+';globalThis.inspect='+inspectDom.toString(),context);
   return context.inspect({uid:spec.expectedUid??uid,stage,query:stage==='author'?undefined:query,
     expectedPath:spec.expectedPath??(stage==='author'?authorPath:'/search_result/'),backgroundText:spec.backgroundText??true,
@@ -79,4 +79,16 @@ assert.equal(page1.cards.length,3);checks++;
 // Opt-in page-1 fallback must still reject guardOnly and author listing scopes.
 assert.equal(read({allowUnsettledPage1:true,guardOnly:true}).error,'BACKGROUND_LAYOUT_UNSETTLED');checks++;
 assert.equal(read({stage:'author',allowUnsettledPage1:true}).error,'BACKGROUND_LAYOUT_UNSETTLED');checks++;
+// Hydrated search.feeds items with real xsecToken merge cleanly without duplicating DOM notes or non-notes.
+const hydrated=read({allowUnsettledPage1:true,initialState:{search:{feeds:{_rawValue:[
+  {modelType:'hot_query',id:'9'.repeat(24),xsecToken:'ignored'},
+  {modelType:'note',id:String(10).padStart(24,'0'),xsecToken:'dup',noteCard:{displayTitle:'Dup DOM'}},
+  {modelType:'note',id:'a'.repeat(24),xsecToken:'',noteCard:{displayTitle:'Missing token'}},
+  {modelType:'note',id:'b'.repeat(24),xsecToken:'realTok123',noteCard:{displayTitle:'Page2 note',user:{nickname:'StudentA',userId:'c'.repeat(24)},interactInfo:{likedCount:'12',commentCount:'3'},type:'normal'}},
+]}}}});
+assert.equal(hydrated.cards.length,4);
+assert.equal(hydrated.hydratedFeedCount,1);
+assert.equal(hydrated.cards[3].fromHydratedFeeds,true);
+assert.equal(hydrated.cards[3].title,'Page2 note');
+assert.ok(hydrated.cards[3].url.includes('xsec_token=realTok123'));checks++;
 console.log(`PASS: ${checks} background masonry-readiness cases; no Chrome/network or CSS mutation`);

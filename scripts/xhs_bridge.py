@@ -1700,6 +1700,30 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                     break
         if stage in {'search','author'} and not data.get('cards') and not data.get('explicitEnd') and not data.get('aiSummary') and not data.get('users'):
             raise BridgeError('CONTENT_LOADING')
+        if (stage=='search' and p.get('sort') not in {'ai_search','users'}
+                and data.get('layoutUnsettledPage1Only') and allow_unsettled_page1
+                and not data.get('explicitEnd')):
+            # Background occluded tabs pause rAF masonry so scrollTop stays 0,
+            # but dispatching a native scroll event still triggers Page 2 fetch
+            # into window.__INITIAL_STATE__.search.feeds (~20 -> ~42 cards).
+            prev_cards=list(data.get('cards') or [])
+            try:
+                adv=driver.call('advance',b,role,allowUnsettledPage1=True,**args)
+                time.sleep(1.5 if fast_mode else 2.2)
+                after,_=_capture_page()
+                if stage=='search':after['sortVerification']=verified_sort
+                after_cards=list(after.get('cards') or [])
+                if len(after_cards)>len(prev_cards):
+                    seen_urls={c.get('url') for c in after_cards if isinstance(c,dict)}
+                    for c in prev_cards:
+                        if isinstance(c,dict) and c.get('url') not in seen_urls:
+                            after_cards.append(c);seen_urls.add(c.get('url'))
+                    after['cards']=after_cards
+                    after['backgroundPage2Triggered']=True
+                    after['backgroundAdvanceAction']=adv.get('action') if isinstance(adv,dict) else None
+                    data=after
+            except BridgeError as exc:
+                if exc.code not in {'CONTENT_LOADING','BACKGROUND_LAYOUT_UNSETTLED'}:raise
         if stage=='body' and not data.get('body') and not data.get('media'):raise BridgeError('CONTENT_LOADING')
     result=store_capture(project,project.task(task['id']),data,count_stall=stage not in {'search','author'})
     if stage=='body' and data.get('body') and data.get('uid')==b['account_uid']:

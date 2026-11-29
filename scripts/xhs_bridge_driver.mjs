@@ -500,7 +500,7 @@ export function inspectDom(opts) {
           const stacked=right-left>=Math.min(...cards.map(card=>card.width))*.95 &&
             bottom-top>=Math.min(...cards.map(card=>card.height))*.95;
           if(sameOrigin || stacked) {
-            if(opts.backgroundText===true && (
+            if(opts.backgroundText===true && (!opts.guardOnly || opts.allowUnsettledGuard===true) && (
                 (opts.allowUnsettledPage1===true && opts.stage==='search') ||
                 (opts.allowUnsettledAuthorPage1===true && opts.stage==='author'))) {
               layoutUnsettled=true;
@@ -595,6 +595,46 @@ export function inspectDom(opts) {
     }
   }
   const cards = [...cardMap.values()].map(({_hasExplicitTitle, ...rest}) => rest);
+  let hydratedFeedCount = 0;
+  if (opts.stage === 'search' && opts._layoutUnsettled && !isAiSearch && !isUserSearch && typeof window !== 'undefined') {
+    try {
+      const rawFeeds = window.__INITIAL_STATE__?.search?.feeds;
+      const feedList = Array.isArray(rawFeeds)
+        ? rawFeeds
+        : (Array.isArray(rawFeeds?._rawValue)
+          ? rawFeeds._rawValue
+          : (Array.isArray(rawFeeds?._value) ? rawFeeds._value : []));
+      const seenIds = new Set(cards.map(c => c.url.match(/\/([a-f0-9]{24})(?:\?|$)/)?.[1]).filter(Boolean));
+      for (const item of feedList) {
+        if (!item || typeof item !== 'object' || item.modelType !== 'note') continue;
+        const id = typeof item.id === 'string' ? item.id : '';
+        const tok = typeof item.xsecToken === 'string' ? item.xsecToken : '';
+        if (!/^[a-f0-9]{24}$/.test(id) || !tok || seenIds.has(id)) continue;
+        seenIds.add(id);
+        const nc = item.noteCard || {};
+        const titleText = String(nc.displayTitle || '').trim();
+        const user = nc.user || {};
+        const author = String(user.nickname || user.nickName || '').trim();
+        const userId = typeof user.userId === 'string' && /^[a-f0-9]{24}$/.test(user.userId) ? user.userId : '';
+        const interact = nc.interactInfo || {};
+        const likeText = interact.likedCount != null ? String(interact.likedCount) : '';
+        const commentText = interact.commentCount != null ? String(interact.commentCount) : '';
+        const isVideo = nc.type === 'video';
+        cards.push({
+          url: `https://www.xiaohongshu.com/search_result/${id}?xsec_token=${encodeURIComponent(tok)}&xsec_source=pc_search`,
+          text: titleText,
+          ...(titleText ? {title: titleText} : {}),
+          ...(author ? {author} : {}),
+          ...(userId ? {authorUrl: `https://www.xiaohongshu.com/user/profile/${userId}`} : {}),
+          ...(likeText ? {likeText} : {}),
+          ...(commentText ? {commentText} : {}),
+          ...(isVideo ? {isVideo: true} : {}),
+          fromHydratedFeeds: true,
+        });
+        hydratedFeedCount++;
+      }
+    } catch {}
+  }
   const ends = [...scope.querySelectorAll('.end-container,.list-end,.no-more,.end')]
     .filter(visible).map(text);
   const selected = [...document.querySelectorAll('.filter-container .active,.filter-panel .active,[aria-checked="true"]')]
@@ -701,7 +741,7 @@ export function inspectDom(opts) {
     ...(isAiSearch ? {aiSearchRoute:true, aiSummary} : {}),
     ...(isUserSearch ? {userSearchRoute:true, users} : {}),
     endSignals:ends,explicitEnd:(isAiSearch || (isUserSearch && (users.length > 0 || userSearchEmpty))) ? true : ends.some(s=>/^(?:-\s*THE END\s*-|没有更多了?|已显示全部|到底了)$/.test(s)),
-    ...(opts._layoutUnsettled?{layoutUnsettledPage1Only:true}:{}),
+    ...(opts._layoutUnsettled?{layoutUnsettledPage1Only:true,...(hydratedFeedCount?{hydratedFeedCount}:{})}:{}),
     visible:!document.hidden};
 }
 
@@ -1295,6 +1335,16 @@ export function advanceDom(opts) {
   if(!anchorRestored && Number.isFinite(opts.resumeTop) && opts.resumeTop>=0)
     scroller.scrollTo({top:opts.resumeTop,behavior:'instant'});
   else if(!anchorRestored)scroller.scrollBy({top:Math.max(500,scroller.clientHeight*.8),behavior:'instant'});
+  if(opts.stage==='search' && opts.allowUnsettledPage1===true && !anchorRestored && scroller.scrollTop===before) {
+    const targets=[typeof window!=='undefined'?window:null,document,document.scrollingElement,document.body,
+      ...document.querySelectorAll('.search-layout,.search-layout__main,.feeds-page,.feeds-container')];
+    for(const t of targets) {
+      if(t && typeof t.dispatchEvent==='function' && typeof Event==='function') {
+        try { t.dispatchEvent(new Event('scroll',{bubbles:true})); } catch {}
+      }
+    }
+    return {action:'background_scroll_event',before,after:scroller.scrollTop,anchorRestored};
+  }
   return {action:'scroll',before,after:scroller.scrollTop,anchorRestored};
 }
 
@@ -2016,7 +2066,7 @@ async function main(cfg) {
     }
     if (cfg.action==='capture') return await evaluateOnce(`(${domSource(inspectDom)})(${JSON.stringify(args)})`);
     if (cfg.action==='advance') {
-      const source=domSource(advanceDom).replace('GUARD(opts)',`(${domSource(inspectDom)})({...opts,guardOnly:true})`);
+      const source=domSource(advanceDom).replace('GUARD(opts)',`(${domSource(inspectDom)})({...opts,guardOnly:true,allowUnsettledGuard:opts.allowUnsettledPage1===true})`);
       return await evaluateOnce(`(${source})(${JSON.stringify({...args,sort:cfg.sort,noteType:cfg.noteType,timeWindow:cfg.timeWindow,resumeTop:cfg.resumeTop,anchor:cfg.anchor,dismissFilters:cfg.dismissFilters})})`);
     }
     publicUrl(cfg.url);

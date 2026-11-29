@@ -94,6 +94,7 @@ class AutomationUpgradesTests(unittest.TestCase):
         class UnsettledDriver:
             def __init__(self):
                 self.calls = []
+                self.advanced = False
 
             def call(self, action, binding=None, role=None, **fields):
                 self.calls.append((action, role, fields))
@@ -104,13 +105,24 @@ class AutomationUpgradesTests(unittest.TestCase):
                     return {'uid': OWN_UID, 'url': search_url, 'visible': False}
                 if action == 'activate':
                     return {'activated': page, 'windowFocusRequested': False}
+                if action == 'advance':
+                    assert fields.get('allowUnsettledPage1') is True
+                    self.advanced = True
+                    return {'action': 'background_scroll_event', 'before': 0, 'after': 0, 'anchorRestored': False}
                 if action == 'verified_capture':
                     raise bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED')
                 if action == 'capture':
                     if fields.get('allowUnsettledPage1') is True:
+                        cards = [{'url': f'https://www.xiaohongshu.com/explore/{NOTE_ID}', 'text': 'Synthetic card'}]
+                        if self.advanced:
+                            cards.append({
+                                'url': f'https://www.xiaohongshu.com/search_result/{"3"*24}?xsec_token=tok&xsec_source=pc_search',
+                                'text': 'Synthetic page2 hydrated card',
+                                'fromHydratedFeeds': True,
+                            })
                         return {
                             'url': search_url, 'uid': OWN_UID, 'stage': 'search',
-                            'cards': [{'url': f'https://www.xiaohongshu.com/explore/{NOTE_ID}', 'text': 'Synthetic card'}],
+                            'cards': cards,
                             'selected': [], 'explicitEnd': False, 'visible': False,
                             'layoutUnsettledPage1Only': True,
                         }
@@ -122,8 +134,11 @@ class AutomationUpgradesTests(unittest.TestCase):
         self.assertTrue(Path(res['snapshot']).is_file())
         saved = json.loads(Path(res['snapshot']).read_text(encoding='utf-8'))
         self.assertTrue(saved.get('layoutUnsettledPage1Only'))
+        self.assertTrue(saved.get('backgroundPage2Triggered'))
+        self.assertEqual(saved.get('backgroundAdvanceAction'), 'background_scroll_event')
+        self.assertEqual(len(saved.get('cards', [])), 2)
         self.assertTrue(saved['sortVerification']['default_general_unsettled_page1'])
-        self.assertFalse(any(c[0] == 'advance' for c in drv.calls))
+        self.assertEqual(sum(1 for c in drv.calls if c[0] == 'advance'), 1)
 
     def test_public_reply_auto_activates_detail_and_flags_occlusion(self):
         ledger = self.root / 'ledger.json'
