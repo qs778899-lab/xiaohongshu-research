@@ -98,7 +98,7 @@ def _extract_cards_from_packet(packet: dict) -> list[dict]:
                 continue
             nid = key[0]
             locator = f'cards/{idx}'
-            dedupe_key = (nid, locator, h)
+            dedupe_key = (nid, locator)
             if dedupe_key in seen:
                 continue
             seen.add(dedupe_key)
