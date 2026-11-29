@@ -885,6 +885,8 @@ def observed_url(project,task):
     if stage=='search':
         if p.get('sort')=='ai_search':
             return 'https://www.xiaohongshu.com/search_result_ai?keyword='+quote(target)
+        if p.get('sort')=='users':
+            return 'https://www.xiaohongshu.com/search_result?keyword='+quote(target)+'&type=52'
         return 'https://www.xiaohongshu.com/search_result?keyword='+quote(target)+'&type=51'
     candidates=exact_target_observed_urls({'bridge_url':p.get('bridge_url')},stage,target)
     for source in p.get('provenance',[]):
@@ -1050,7 +1052,8 @@ def store_capture(project,task,data,*,count_stall=True):
     if not path.exists():path.write_bytes(raw)
     from xhs_rounds import semantic
     stable_cards=[{'text':r.get('text'),'path':target_path(urlparse(r.get('url','')).path)} for r in data.get('cards',[])]
-    signature=hashlib.sha256(json.dumps({'body':data.get('body'),'cards':stable_cards,
+    stable_users=[{'uid':r.get('uid'),'name':r.get('name'),'text':r.get('text')} for r in data.get('users',[])]
+    signature=hashlib.sha256(json.dumps({'body':data.get('body'),'cards':stable_cards,'users':stable_users,
         'results':[semantic(r) for r in data.get('results',[])],'end':data.get('explicitEnd')},sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     duplicate=h in progress.get('hashes',[])
     semantic_duplicate=signature==progress.get('content_signature')
@@ -1587,29 +1590,42 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                 thread['prior_capture_source']=old.get('last_snapshot','')
     else:
         unsettled_page1=False
-        can_fallback_page1=(allow_unsettled_page1 and ((stage=='search' and p.get('sort')=='general') or stage=='author')
+        can_fallback_page1=(allow_unsettled_page1 and ((stage=='search' and p.get('sort') in (set(SORT_LABELS)|{'users'})) or stage=='author')
                             and args.get('backgroundText') is True and not p.get('bridge',{}).get('hashes'))
-        if data is None:
+        def _capture_page():
             try:
-                data=ready_capture(project,b,driver,role,args,fast_mode=fast_mode)
+                return ready_capture(project,b,driver,role,args,fast_mode=fast_mode),False
             except BridgeError as exc:
                 if exc.code!='BACKGROUND_LAYOUT_UNSETTLED' or not can_fallback_page1:raise
                 fallback_flag={'allowUnsettledAuthorPage1':True} if stage=='author' else {'allowUnsettledPage1':True}
-                data=driver.call('capture',b,role,**fallback_flag,**args)
-                if not isinstance(data,dict) or not (data.get('cards') or data.get('profile')):raise
-                unsettled_page1=bool(data.get('layoutUnsettledPage1Only'))
+                cap=driver.call('capture',b,role,**fallback_flag,**args)
+                if not isinstance(cap,dict) or not (cap.get('cards') or cap.get('profile') or cap.get('users') or cap.get('explicitEnd')):raise
+                return cap,bool(cap.get('layoutUnsettledPage1Only'))
+        if data is None:
+            data,unsettled_page1=_capture_page()
         if stage=='search':
             is_ai_search=p.get('sort')=='ai_search'
+            is_user_search=p.get('sort')=='users'
             if is_ai_search:
                 verified_sort={'label':'ai_search','url':data['url'],'at':legacy.now(),
                                'selected_before_close':list(data.get('selected',[])),
                                'verified_before_close':True,'ai_search_route':True}
                 data['sortVerification']=verified_sort
+            elif is_user_search:
+                if not data.get('users') and not data.get('explicitEnd'):
+                    action=driver.call('advance',b,role,sort='users',**args)
+                    if isinstance(action,dict) and action.get('action')=='user_tab_clicked':
+                        time.sleep(1)
+                        data,unsettled_page1=_capture_page()
+                verified_sort={'label':'users','url':data['url'],'at':legacy.now(),
+                               'selected_before_close':list(data.get('selected',[])),
+                               'verified_before_close':True,'user_search_route':True}
+                data['sortVerification']=verified_sort
             else:
                 label=SORT_LABELS[p['sort']]
                 note_type=p.get('note_type')
                 time_window=p.get('time_window')
-                if unsettled_page1 and not note_type and not time_window:
+                if unsettled_page1 and p.get('sort')=='general' and not note_type and not time_window:
                     verified_sort={'label':label,'url':data['url'],'at':legacy.now(),
                                    'selected_before_close':list(data.get('selected',[])),
                                    'verified_before_close':False,
@@ -1620,7 +1636,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                         for attempt in range(2):
                             action=driver.call('advance',b,role,sort=p['sort'],**args)
                             time.sleep(1)
-                            data=ready_capture(project,b,driver,role,args,fast_mode=fast_mode)
+                            data,unsettled_page1=_capture_page()
                             if label in data.get('selected',[]) or action.get('action')=='sort_clicked':break
                         if label not in data.get('selected',[]):raise BridgeError('SORT_UNCONFIRMED')
                     filter_checks={}
@@ -1635,7 +1651,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                             for attempt in range(2):
                                 action=driver.call('advance',b,role,**{opt_key:opt_val},**args)
                                 time.sleep(1)
-                                data=ready_capture(project,b,driver,role,args,fast_mode=fast_mode)
+                                data,unsettled_page1=_capture_page()
                                 if flabel in data.get('selected',[]) or action.get('action')=='filter_clicked':break
                             if flabel not in data.get('selected',[]):raise BridgeError('SORT_UNCONFIRMED')
                         filter_checks[opt_key]={'value':opt_val,'label':flabel,'verified':True}
@@ -1646,7 +1662,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                     dismissed=driver.call('advance',b,role,dismissFilters=True,**args)
                     if not (fast_mode and isinstance(dismissed,dict) and dismissed.get('action')=='filter_already_closed'):
                         time.sleep(0.4 if fast_mode else 1)
-                        data=ready_capture(project,b,driver,role,args,fast_mode=fast_mode)
+                        data,unsettled_page1=_capture_page()
                     data['sortVerification']=verified_sort
         if stage in {'search','author'} and not unsettled_page1:
             previous_top=p.get('bridge',{}).get('cursor',{}).get('scrollTop',0)
@@ -1681,7 +1697,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                     project.db.execute('UPDATE tasks SET payload=?,updated=? WHERE id=?',
                         (xp.dumps(current['payload']),legacy.now(),task['id']));project.db.commit()
                     break
-        if stage in {'search','author'} and not data.get('cards') and not data.get('explicitEnd') and not data.get('aiSummary'):
+        if stage in {'search','author'} and not data.get('cards') and not data.get('explicitEnd') and not data.get('aiSummary') and not data.get('users'):
             raise BridgeError('CONTENT_LOADING')
         if stage=='body' and not data.get('body') and not data.get('media'):raise BridgeError('CONTENT_LOADING')
     result=store_capture(project,project.task(task['id']),data,count_stall=stage not in {'search','author'})
@@ -1691,7 +1707,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
     if stage in {'roots','replies'}:
         from xhs_browser import merge_browser_progress
         legacy.write_json(shared,merge_browser_progress(prior,{'coverage':data.get('deepCoverage',{}),'data':data.get('results',[])},result['snapshot']))
-    if stage in {'search','author'} and p.get('sort')!='ai_search' and not data.get('layoutUnsettledPage1Only') and not data.get('explicitEnd') and (force_advance or not result['awaiting_review']):
+    if stage in {'search','author'} and p.get('sort') not in {'ai_search','users'} and not data.get('layoutUnsettledPage1Only') and not data.get('explicitEnd') and (force_advance or not result['awaiting_review']):
         # Cards can precede layout. Capture the post-scroll state before another
         # task navigates this shared role, preserving both discoveries and cursor.
         time.sleep(0.4 if fast_mode else 2)

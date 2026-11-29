@@ -396,6 +396,10 @@ export function inspectDom(opts) {
   if (opts.expectedPath && targetPath(u.pathname) !== targetPath(opts.expectedPath)) return {error:'TARGET_MISMATCH'};
   if (opts.query && u.searchParams.get('keyword') !== opts.query) return {error:'QUERY_MISMATCH'};
   const isAiSearch = opts.stage==='search' && /^\/search_result_ai\/?$/.test(u.pathname);
+  const isUserSearch = opts.stage==='search' && /^\/search_result\/?$/.test(u.pathname) && (
+    u.searchParams.get('type')==='52' ||
+    [...document.querySelectorAll('.channel.active,[class*="channel"][class*="active"],[role="tab"][aria-selected="true"]')]
+      .some(e=>text(e)==='用户'));
   const extractAuthorProfile = () => {
     if (opts.stage !== 'author') return null;
     const root = document.querySelector?.('.user-info,.user-basic,.info-part,#userPageContainer,.user-page') || document.body;
@@ -460,9 +464,9 @@ export function inspectDom(opts) {
     const emptyAuthor=opts.stage==='author' && !opts.guardOnly ? detectEmptyAuthorProfile() : null;
     if (emptyAuthor && viewportReady && laidOut(emptyAuthor.container, true)) {
       opts._emptyAuthor = emptyAuthor;
-    } else if (isAiSearch && !opts.guardOnly) {
-      const aiRoot = selectResults()?.scope || document.querySelector?.('[class*="search-ai"],[class*="ai-search"],.search-layout__main,.search-layout,main,#app');
-      if (!viewportReady || !laidOut(aiRoot, true)) return {error:'CONTENT_LOADING'};
+    } else if ((isAiSearch || isUserSearch) && !opts.guardOnly) {
+      const altRoot = selectResults()?.scope || document.querySelector?.('.user-list-box,.user-list,[class*="search-ai"],[class*="ai-search"],.search-layout__main,.search-layout,main,#app');
+      if (!viewportReady || !laidOut(altRoot, true)) return {error:'CONTENT_LOADING'};
     } else {
       const selection=listingScope ? selectResults() : null;
       const content=listingScope ? (selection?.scope?.closest?.('.search-layout__main,.search-layout') || selection?.scope) :
@@ -525,9 +529,9 @@ export function inspectDom(opts) {
   }
   const listing=opts.stage==='search' || opts.stage==='author';
   const chosen=listing ? selectResults() : null;
-  if(listing && !chosen && !isAiSearch)return {error:'CONTENT_LOADING'};
-  const scope = isAiSearch
-    ? (chosen?.scope?.closest?.('.search-layout__main,.search-layout') || chosen?.scope || document.querySelector?.('[class*="search-ai"],[class*="ai-search"],.search-layout__main,.search-layout,main,#app'))
+  if(listing && !chosen && !isAiSearch && !isUserSearch)return {error:'CONTENT_LOADING'};
+  const scope = (isAiSearch || isUserSearch)
+    ? (document.querySelector?.('.user-list-box,.user-list') || chosen?.scope?.closest?.('.search-layout__main,.search-layout') || chosen?.scope || document.querySelector?.('[class*="search-ai"],[class*="ai-search"],.search-layout__main,.search-layout,main,#app'))
     : (listing ? (chosen.scope.closest?.('.search-layout__main,.search-layout') || chosen.scope) :
       document.querySelector('.note-detail-mask,.note-detail-container,.note-container'));
   if (!scope) return {error:'CONTENT_LOADING'};
@@ -660,23 +664,42 @@ export function inspectDom(opts) {
     } catch {}
   }
   const aiSummary = isAiSearch ? text(scope).slice(0, 4000) : '';
+  const users = [];
+  if (isUserSearch) {
+    const seenUsers = new Set();
+    const profRe = /^https:\/\/www\.xiaohongshu\.com\/user\/profile\/([a-f0-9]{24})(?:[/?#]|$)/;
+    for (const a of [...scope.querySelectorAll('a[href*="/user/profile/"]')].filter(visible)) {
+      if (a.closest?.('.side-bar,.header-container,header,nav')) continue;
+      const m = (a.href || '').match(profRe);
+      if (!m || m[1] === uid || seenUsers.has(m[1])) continue;
+      seenUsers.add(m[1]);
+      const box = a.closest?.('.user-item-box,.user-item,[class*="user-item"],li') || a.parentElement || a;
+      const nameEl = box.querySelector?.('.user-name,.name,.nickname,[class*="name"]');
+      const name = text(nameEl || a).slice(0, 120);
+      const boxText = text(box).replace(/\s+/g, ' ').slice(0, 320);
+      users.push({url: a.href, uid: m[1], name, text: boxText});
+      if (users.length >= 60) break;
+    }
+  }
   let position=null;
   if(opts.stage==='search' || opts.stage==='author') {
     const selectedRoot=selectResults();
-    if(!selectedRoot && !isAiSearch)return {error:'CONTENT_LOADING'};
+    if(!selectedRoot && !isAiSearch && !isUserSearch)return {error:'CONTENT_LOADING'};
     const scroller = selectedRoot?.scroller || document.scrollingElement || {scrollTop:0, scrollHeight:0, clientHeight:0};
     const ids=cards.map(c=>c.url.match(/\/([a-f0-9]{24})(?:\?|$)/)?.[1]).filter(Boolean);
     position={scrollTop:scroller.scrollTop || 0,scrollHeight:scroller.scrollHeight || 0,viewportHeight:scroller.clientHeight || 0,
       firstNoteId:ids[0] || null,lastNoteId:ids.at(-1) || null,uniqueNoteCount:new Set(ids).size,
       loading:false};
   }
+  const userSearchEmpty = isUserSearch && users.length === 0 && /暂无|没有找到|无相关|换个词/.test(text(scope));
   return {url:location.href,uid,stage:opts.stage,title,body,cards,media,selected,authors,
     position,sortControls,
     ...(publishDate ? {publishDate} : {}),
     ...(profile ? {profile} : {}),
     ...(videoStreams.length ? {videoStreams, ...(videoDuration !== null ? {videoDuration} : {})} : {}),
     ...(isAiSearch ? {aiSearchRoute:true, aiSummary} : {}),
-    endSignals:ends,explicitEnd:isAiSearch ? true : ends.some(s=>/^(?:-\s*THE END\s*-|没有更多了?|已显示全部|到底了)$/.test(s)),
+    ...(isUserSearch ? {userSearchRoute:true, users} : {}),
+    endSignals:ends,explicitEnd:(isAiSearch || (isUserSearch && (users.length > 0 || userSearchEmpty))) ? true : ends.some(s=>/^(?:-\s*THE END\s*-|没有更多了?|已显示全部|到底了)$/.test(s)),
     ...(opts._layoutUnsettled?{layoutUnsettledPage1Only:true}:{}),
     visible:!document.hidden};
 }
@@ -1209,6 +1232,14 @@ export function advanceDom(opts) {
   const checked = GUARD(opts);
   if (checked.error) return checked;
   const visible = e => !!e.getClientRects().length;
+  if (opts.sort === 'users') {
+    const tabs = [...document.querySelectorAll('.channel,[class*="channel"],[role="tab"],div,span,button,a')]
+      .filter(e=>visible(e) && e.innerText?.trim()==='用户');
+    const leaf = tabs.find(e=>!tabs.some(c=>c!==e && e.contains(c)));
+    if (!leaf) return {error:'SORT_CONTROL_UNAVAILABLE'};
+    leaf.click();
+    return {action:'user_tab_clicked',sort:'users'};
+  }
   if (opts.sort || opts.noteType || opts.timeWindow) {
     const sortLabels = {general:'综合',latest:'最新',popular:'最多点赞',most_commented:'最多评论'};
     const noteTypeLabels = {image:'图文',video:'视频',all:'不限'};
