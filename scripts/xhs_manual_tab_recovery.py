@@ -848,6 +848,12 @@ def validated_probe(probe_ref):
         validate_review(check_pointer(prior['review']),prior_probe)
     initial=check_pointer(inspected['initial_inspection']) if inspected.get('initial_inspection') else inspected
     nr.require(initial['attempt']==inspected['attempt'],'MANUAL_ATTEMPT_CHANGED')
+    if initial.get('prior_grant'):
+        prior=check_pointer(initial['prior_grant'])
+        nr.require(prior.get('kind')==GRANT_KIND and prior.get('scope')=='rendered_public_web_only'
+                   and prior.get('stops')==attempt['stops'],'MANUAL_PRIOR_GRANT_CHANGED')
+        prior_probe,_,_=validated_probe(prior['probe'])
+        validate_review(check_pointer(prior['review']),prior_probe)
     continuation_root=Path(inspected.get('initial_inspection',probe['inspection'])['file']).parent
     if (continuation_root/'finish-inspection-layout-attempt.json').exists() or initial.get('finish_inspection_layout'):
         layout_ref=initial.get('finish_inspection_layout')
@@ -929,9 +935,14 @@ def recheck(project,name):
             slot['window_id']=old['authority']['tabs'][role]['window_id']
     nr.require(authority(b)==old['authority'],'MANUAL_AUTHORITY_CHANGED')
     last_url=b['tabs']['detail']['last_url']
+    last_err_code=(b.get('last_error') or {}).get('code') if isinstance(b.get('last_error'),dict) else None
     prior_web_val=None
+    is_author_recheck=False
     if proof_args(last_url)==proof_args(capture['url']):
         target_url=capture['url']
+    elif profile_id(last_url) and last_err_code in {None,'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'}:
+        is_author_recheck=True
+        target_url=last_url
     else:
         last_nid=note_id(last_url)
         wv=b.get('web_validation') if isinstance(b.get('web_validation'),dict) else {}
@@ -959,12 +970,28 @@ def recheck(project,name):
         nr.require(nr.current_stops(keys)==old['stops']==attempt['stops'],'MANUAL_STOP_CHANGED')
         nr.require(not (root/'attempt.json').exists(),'MANUAL_RECHECK_ALREADY_ATTEMPTED')
         evidence(root/'attempt.json',{'at':xp.legacy.now(),'prior_grant':old_ref,
-                 'code_fingerprint':code_fingerprint(),'scope':'same_normal_note_read_only_no_navigation',
+                 'code_fingerprint':code_fingerprint(),
+                 'scope':'same_normal_author_read_only_no_navigation' if is_author_recheck else 'same_normal_note_read_only_no_navigation',
                  **({'prior_web_validation':prior_web_val} if prior_web_val else {})})
         driver=bridge.Driver(b['runtime'])
         try:
             meta=bridge.verify_tab(driver,b,'detail');evidence(root/'metadata.json',meta)
             args=proof_args(target_url)
+            if is_author_recheck:
+                try:
+                    actual=driver.call('capture',b,'detail',**args)
+                except bridge.BridgeError as exc:
+                    if exc.code!='BACKGROUND_LAYOUT_UNSETTLED':raise
+                    actual=driver.call('capture',b,'detail',allowUnsettledAuthorPage1=True,**args)
+                require_capture(actual,b,args)
+                ref=evidence(root/'actual-author.json',actual)
+                nr.require(nr.current_stops(keys)==old['stops'],'MANUAL_STOP_CHANGED')
+                prev_insp=check_pointer(previous['inspection'])
+                insp_result={'kind':KIND,'at':xp.legacy.now(),'attempt':prev_insp['attempt'],'binding':b,
+                             'capture':ref,'collection_permitted':False,'original_binding_unchanged':True,
+                             'prior_grant':old_ref,'stops_unchanged':True}
+                evidence(root/'inspection.json',insp_result)
+                return {'inspection':str(root/'inspection.json'),'capture':ref,'collection_permitted':False}
             actual=driver.call('capture',b,'detail',**args);require_capture(actual,b,args)
             ref=evidence(root/'actual-note.json',actual)
             nr.require(nr.current_stops(keys)==old['stops'],'MANUAL_STOP_CHANGED')
