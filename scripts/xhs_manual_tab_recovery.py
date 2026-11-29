@@ -133,6 +133,52 @@ def valid_public_author(author):
     return (parsed.scheme=='https' and parsed.netloc=='www.xiaohongshu.com' and not parsed.fragment
             and re.fullmatch(r'/user/profile/[a-f0-9]{24}/?',parsed.path) is not None)
 
+def _capture_loaded_page(driver,b,args):
+    """Read an already-loaded normal page; tolerate occluded page-1 search layout only."""
+    for index in range(RENDER_WAIT_POLLS):
+        try:
+            return driver.call('capture',b,'detail',**args)
+        except bridge.BridgeError as exc:
+            if exc.code=='BACKGROUND_LAYOUT_UNSETTLED' and args.get('stage')=='search':
+                return driver.call('capture',b,'detail',**args,allowUnsettledPage1=True)
+            if exc.code=='CONTENT_LOADING' and index<RENDER_WAIT_POLLS-1:
+                time.sleep(1)
+                continue
+            raise
+
+def _validate_attempt_record(attempt_file,attempt):
+    root=attempt_file.parent
+    project=Path(attempt['project']).resolve();xp.legacy.research_path(project)
+    nr.require(root.parent==project/'bridge'/'manual-tab-recoveries','MANUAL_PROJECT_CHANGED')
+    parent=check_pointer(attempt['parent']);metadata=check_pointer(attempt['metadata']);user=check_pointer(attempt['user'])
+    target=active_metadata(metadata)
+    nr.require(attempt['target']==target and attempt['args']==proof_args(target['url']),'MANUAL_ATTEMPT_CHANGED')
+    expected_id=xp.digest({'stops':attempt['stops'],'context':parent['context_id'],'tabId':target['tabId']})
+    nr.require(root.name==expected_id and attempt_file.name=='attempt.json','MANUAL_ATTEMPT_LOCATION_CHANGED')
+    expected_reservation=(xp.legacy.account_root()/'manual-tab-attempts'/(expected_id+'.json')).resolve()
+    nr.require(Path(attempt['account_attempt']['file']).resolve()==expected_reservation,'MANUAL_RESERVATION_LOCATION_CHANGED')
+    slot={'session':'xhs-manual-'+expected_id[:24],'owned':False,'state':'user_bound',
+          'window_id':target['windowId'],'chrome_tab_id':target['tabId'],'last_url':target['url']}
+    expected={k:parent[k] for k in ('format','profile_label','context_id','account_uid','profile_guard_key','runtime')}
+    expected['project']=str(project)
+    expected.update(binding_name='manual-'+expected_id[:24],session=slot['session'],
+                    extension_version=bridge.effective_extension_version(parent),authorization=user['user_statement'],
+                    transport_surface='browser',manual_single_tab=True,tabs={'search':slot,'detail':slot},
+                    state='probe_only',background_text_collection=True)
+    nr.require(attempt['candidate']==expected,'MANUAL_CANDIDATE_CHANGED')
+    nr.require(note_id(target['url']) not in excluded_notes(parent),'ORIGINAL_RESTRICTED_NOTE_EXCLUDED')
+    nr.require(all(nr.stamp(user.get('processed_at'))>nr.stamp(v['at']) for v in attempt['stops'].values()),
+               'MANUAL_CONFIRMATION_PREDATES_STOP')
+    reservation=check_pointer(attempt['account_attempt'])
+    nr.require(reservation.get('kind')=='manual_tab_attempt_reservation_v1'
+               and reservation.get('project')==str(project) and reservation.get('tab_id')==target['tabId']
+               and reservation.get('parent_project')==attempt.get('parent_project',attempt['project'])
+               and reservation.get('context_id')==parent['context_id'] and reservation.get('stops')==attempt['stops'],
+               'MANUAL_ATTEMPT_CHANGED')
+    source_project=Path(attempt.get('parent_project',attempt['project']))
+    nr.require(bridge.load_binding(source_project,parent['binding_name'])==parent,'MANUAL_PARENT_CHANGED')
+    return project,source_project,parent,target,attempt['args']
+
 def inspect(project,parent_name,metadata_file,user_file,parent_project=None):
     project=Path(project).resolve()
     xp.legacy.research_path(project)
@@ -181,7 +227,7 @@ def inspect(project,parent_name,metadata_file,user_file,parent_project=None):
             ident=driver.call('identity',b,'detail')
             evidence(root/'identity.json',ident)
             nr.require(ident.get('uid')==b['account_uid'] and ident.get('url')==target['url'],'MANUAL_IDENTITY_CHANGED')
-            capture=ident if args['stage'] in {'home','author'} else driver.call('capture',b,'detail',**args)
+            capture=ident if args['stage'] in {'home','author'} else _capture_loaded_page(driver,b,args)
             capture_ref=evidence(root/'loaded-page.json',capture)
             require_capture(capture,b,args)
             nr.require(nr.current_stops(keys)==stops,'MANUAL_STOP_CHANGED')
@@ -195,11 +241,73 @@ def inspect(project,parent_name,metadata_file,user_file,parent_project=None):
             raise
         finally:driver.close()
 
-def finish_inspection(attempt_file, verify_focus=False):
-    """One continuation after a proven pre-bind focus failure; no unknown retries."""
+def finish_inspection(attempt_file, verify_focus=False, layout_observation=None):
+    """One continuation after pre-bind focus or post-identity local layout failure."""
     attempt_file=Path(attempt_file).resolve();attempt,_=nr.read_json(attempt_file)
     root=attempt_file.parent
     failure,_=nr.read_json(root/'inspection-failure.json')
+    if failure.get('error') in {'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'} and not verify_focus:
+        nr.require((root/'adopted.json').exists() and (root/'identity.json').exists(),
+                   'MANUAL_LAYOUT_CONTINUATION_IDENTITY_REQUIRED')
+        nr.require(not (root/'loaded-page.json').exists() and not (root/'inspection.json').exists(),
+                   'MANUAL_INSPECTION_ALREADY_COMPLETED')
+        marker='finish-inspection-layout-attempt.json'
+        failure_name='finish-inspection-layout-failure.json'
+        nr.require(not (root/marker).exists(),'MANUAL_FINISH_INSPECTION_ALREADY_ATTEMPTED')
+        project,source_project,parent,target,args=_validate_attempt_record(attempt_file,attempt)
+        b=json.loads(json.dumps(attempt['candidate']))
+        adopted,_=nr.read_json(root/'adopted.json')
+        nr.require(adopted.get('chromeTabId')==target['tabId'] and adopted.get('windowId')==target['windowId']
+                   and adopted.get('url')==target['url'] and adopted.get('owned') is False
+                   and isinstance(adopted.get('page'),str) and bool(adopted['page']),'MANUAL_ADOPTED_TAB_CHANGED')
+        ident0,_=nr.read_json(root/'identity.json')
+        nr.require(ident0.get('uid')==b['account_uid'] and ident0.get('url')==target['url']
+                   and ident0.get('page')==adopted['page'],'MANUAL_IDENTITY_CHANGED')
+        observation_ref=None
+        if layout_observation is not None:
+            observed,_=nr.read_json(layout_observation)
+            nr.require(observed.get('reader') in ALLOWED_READERS and observed.get('account_uid')==b['account_uid']
+                       and observed.get('normal_search_visible') is True and observed.get('no_access_warning') is True
+                       and observed.get('window_restored') is True and bool(observed.get('summary')),
+                       'MANUAL_LAYOUT_OBSERVATION_REQUIRED')
+            nr.require(proof_args(observed.get('url',''))==args
+                       and nr.stamp(observed.get('observed_at'))>nr.stamp(failure['at']),
+                       'MANUAL_LAYOUT_OBSERVATION_SCOPE_CHANGED')
+            observation_ref=pointer(layout_observation)
+        for slot in b['tabs'].values():slot['page']=adopted['page']
+        with nr.locked_stops(parent['profile_guard_key'],parent['account_uid']) as keys:
+            nr.require(nr.current_stops(keys)==attempt['stops'],'MANUAL_STOP_CHANGED')
+            with (root/marker).open('x') as f:
+                json.dump({'at':xp.legacy.now(),'attempt':pointer(attempt_file),
+                           'failure':pointer(root/'inspection-failure.json'),
+                           'adopted':pointer(root/'adopted.json'),'identity':pointer(root/'identity.json'),
+                           'navigation':False,
+                           **({'layout_observation':observation_ref} if observation_ref else {})},f)
+            driver=bridge.Driver(b['runtime'])
+            try:
+                meta=driver.call('metadata',b,'detail')
+                evidence(root/'finish-inspection-layout-metadata.json',meta)
+                nr.require(meta.get('page')==adopted['page'] and proof_args(meta.get('url',''))==args,
+                           'MANUAL_PAGE_CHANGED')
+                ident=driver.call('identity',b,'detail')
+                evidence(root/'finish-inspection-layout-identity.json',ident)
+                nr.require(ident.get('uid')==b['account_uid'] and proof_args(ident.get('url',''))==args,
+                           'MANUAL_IDENTITY_CHANGED')
+                capture=ident if args['stage'] in {'home','author'} else _capture_loaded_page(driver,b,args)
+                capture_ref=evidence(root/'loaded-page.json',capture);require_capture(capture,b,args)
+                nr.require(nr.current_stops(keys)==attempt['stops'],'MANUAL_STOP_CHANGED')
+                nr.require(bridge.load_binding(source_project,parent['binding_name'])==parent,'MANUAL_PARENT_CHANGED')
+                result={'kind':KIND,'at':xp.legacy.now(),'attempt':pointer(attempt_file),'binding':b,
+                        'capture':capture_ref,'collection_permitted':False,'original_binding_unchanged':True,
+                        'finish_inspection_layout':pointer(root/marker)}
+                evidence(root/'inspection.json',result)
+                return {'inspection':str(root/'inspection.json'),'capture':capture_ref,'collection_permitted':False}
+            except Exception as exc:
+                evidence(root/failure_name,{'at':xp.legacy.now(),'error':str(exc),'collection_permitted':False})
+                if getattr(exc,'code',None)=='ACCESS_STOP':nr.identity.stop_all(keys,nr.STOP_REASON)
+                raise
+            finally:driver.close()
+    nr.require(layout_observation is None,'MANUAL_PREBIND_FOCUS_FAILURE_REQUIRED')
     nr.require(failure.get('error')=='USER_TAB_NOT_FOCUSED','MANUAL_PREBIND_FOCUS_FAILURE_REQUIRED')
     nr.require(not any((root/name).exists() for name in ('adopted.json','identity.json','loaded-page.json','inspection.json')),
                'MANUAL_INSPECTION_MAY_HAVE_PROGRESS')
@@ -216,36 +324,8 @@ def finish_inspection(attempt_file, verify_focus=False):
         marker='verified-focus-attempt.json'
         failure_name='verified-focus-failure.json'
     nr.require(not (root/marker).exists(),'MANUAL_FINISH_INSPECTION_ALREADY_ATTEMPTED')
-    project=Path(attempt['project']).resolve();xp.legacy.research_path(project)
-    nr.require(root.parent==project/'bridge'/'manual-tab-recoveries','MANUAL_PROJECT_CHANGED')
-    parent=check_pointer(attempt['parent']);metadata=check_pointer(attempt['metadata']);user=check_pointer(attempt['user'])
-    target=active_metadata(metadata)
-    nr.require(attempt['target']==target and attempt['args']==proof_args(target['url']),'MANUAL_ATTEMPT_CHANGED')
-    expected_id=xp.digest({'stops':attempt['stops'],'context':parent['context_id'],'tabId':target['tabId']})
-    nr.require(root.name==expected_id and attempt_file.name=='attempt.json','MANUAL_ATTEMPT_LOCATION_CHANGED')
-    expected_reservation=(xp.legacy.account_root()/'manual-tab-attempts'/(expected_id+'.json')).resolve()
-    nr.require(Path(attempt['account_attempt']['file']).resolve()==expected_reservation,'MANUAL_RESERVATION_LOCATION_CHANGED')
-    slot={'session':'xhs-manual-'+expected_id[:24],'owned':False,'state':'user_bound',
-          'window_id':target['windowId'],'chrome_tab_id':target['tabId'],'last_url':target['url']}
-    expected={k:parent[k] for k in ('format','profile_label','context_id','account_uid','profile_guard_key','runtime')}
-    expected['project']=str(project)
-    expected.update(binding_name='manual-'+expected_id[:24],session=slot['session'],
-                    extension_version=bridge.effective_extension_version(parent),authorization=user['user_statement'],
-                    transport_surface='browser',manual_single_tab=True,tabs={'search':slot,'detail':slot},
-                    state='probe_only',background_text_collection=True)
-    nr.require(attempt['candidate']==expected,'MANUAL_CANDIDATE_CHANGED')
-    nr.require(note_id(target['url']) not in excluded_notes(parent),'ORIGINAL_RESTRICTED_NOTE_EXCLUDED')
-    nr.require(all(nr.stamp(user.get('processed_at'))>nr.stamp(v['at']) for v in attempt['stops'].values()),
-               'MANUAL_CONFIRMATION_PREDATES_STOP')
-    reservation=check_pointer(attempt['account_attempt'])
-    nr.require(reservation.get('kind')=='manual_tab_attempt_reservation_v1'
-               and reservation.get('project')==str(project) and reservation.get('tab_id')==target['tabId']
-               and reservation.get('parent_project')==attempt.get('parent_project',attempt['project'])
-               and reservation.get('context_id')==parent['context_id'] and reservation.get('stops')==attempt['stops'],
-               'MANUAL_ATTEMPT_CHANGED')
-    source_project=Path(attempt.get('parent_project',attempt['project']))
-    nr.require(bridge.load_binding(source_project,parent['binding_name'])==parent,'MANUAL_PARENT_CHANGED')
-    b=attempt['candidate'];target=attempt['target'];args=attempt['args']
+    project,source_project,parent,target,args=_validate_attempt_record(attempt_file,attempt)
+    b=attempt['candidate']
     with nr.locked_stops(parent['profile_guard_key'],parent['account_uid']) as keys:
         nr.require(nr.current_stops(keys)==attempt['stops'],'MANUAL_STOP_CHANGED')
         driver=bridge.Driver(b['runtime'])
@@ -268,7 +348,7 @@ def finish_inspection(attempt_file, verify_focus=False):
             for slot in b['tabs'].values():slot['page']=adopted['page']
             ident=driver.call('identity',b,'detail');evidence(root/'identity.json',ident)
             nr.require(ident.get('uid')==b['account_uid'] and ident.get('url')==target['url'],'MANUAL_IDENTITY_CHANGED')
-            capture=ident if args['stage'] in {'home','author'} else driver.call('capture',b,'detail',**args)
+            capture=ident if args['stage'] in {'home','author'} else _capture_loaded_page(driver,b,args)
             capture_ref=evidence(root/'loaded-page.json',capture);require_capture(capture,b,args)
             nr.require(nr.current_stops(keys)==attempt['stops'],'MANUAL_STOP_CHANGED')
             nr.require(bridge.load_binding(source_project,parent['binding_name'])==parent,'MANUAL_PARENT_CHANGED')
@@ -380,6 +460,11 @@ def probe_search(inspection_file,task_id):
                     require_capture(captured,b,args)
                     break
                 except bridge.BridgeError as exc:
+                    if exc.code=='BACKGROUND_LAYOUT_UNSETTLED' and args.get('stage')=='search' and index==RENDER_WAIT_POLLS-1:
+                        captured=driver.call('capture',b,'detail',**args,allowUnsettledPage1=True)
+                        evidence(root/f'search-capture-{index}.json',captured)
+                        require_capture(captured,b,args)
+                        break
                     if exc.code not in {'CONTENT_LOADING','BACKGROUND_LAYOUT_UNSETTLED'} or index==RENDER_WAIT_POLLS-1:raise
                     time.sleep(1)
             nr.require(nr.current_stops(keys)==attempt['stops'],'MANUAL_STOP_CHANGED')
@@ -516,7 +601,7 @@ def finish_search(inspection_file,layout_observation=None):
         try:
             meta=driver.call('metadata',b,'detail');evidence(root/'search-resumed-metadata.json',meta)
             nr.require(meta.get('page')==previous['page'] and proof_args(meta['url'])==args,'MANUAL_PAGE_CHANGED')
-            captured=driver.call('capture',b,'detail',**args)
+            captured=_capture_loaded_page(driver,b,args)
             capture_ref=evidence(root/'search-resumed-capture.json',captured)
             require_capture(captured,b,args)
             nr.require(nr.current_stops(keys)==attempt['stops'],'MANUAL_STOP_CHANGED')
@@ -626,7 +711,7 @@ def resume_verified_search(inspection_file,user_file):
             nr.require(ident.get('page')==b['tabs']['detail']['page']
                        and ident.get('uid')==b['account_uid'] and proof_args(ident.get('url',''))==args,
                        'MANUAL_IDENTITY_CHANGED')
-            captured=driver.call('capture',b,'detail',**args)
+            captured=_capture_loaded_page(driver,b,args)
             capture_ref=evidence(root/'verified-search-capture.json',captured)
             bridge.safe_url(captured.get('url',''));require_capture(captured,b,args)
             nr.require(nr.current_stops(keys)==attempt['stops'],'MANUAL_STOP_CHANGED')
@@ -764,6 +849,22 @@ def validated_probe(probe_ref):
     initial=check_pointer(inspected['initial_inspection']) if inspected.get('initial_inspection') else inspected
     nr.require(initial['attempt']==inspected['attempt'],'MANUAL_ATTEMPT_CHANGED')
     continuation_root=Path(inspected.get('initial_inspection',probe['inspection'])['file']).parent
+    if (continuation_root/'finish-inspection-layout-attempt.json').exists() or initial.get('finish_inspection_layout'):
+        layout_ref=initial.get('finish_inspection_layout')
+        nr.require(layout_ref==pointer(continuation_root/'finish-inspection-layout-attempt.json'),
+                   'MANUAL_LAYOUT_CONTINUATION_CHANGED')
+        layout_rec=check_pointer(layout_ref)
+        nr.require(layout_rec.get('attempt')==initial['attempt']
+                   and layout_rec.get('failure')==pointer(continuation_root/'inspection-failure.json')
+                   and layout_rec.get('adopted')==pointer(continuation_root/'adopted.json')
+                   and layout_rec.get('identity')==pointer(continuation_root/'identity.json')
+                   and layout_rec.get('navigation') is False,
+                   'MANUAL_LAYOUT_CONTINUATION_CHANGED')
+        orig_fail=check_pointer(layout_rec['failure'])
+        nr.require(orig_fail.get('error') in {'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'},
+                   'MANUAL_LAYOUT_CONTINUATION_CHANGED')
+        if layout_rec.get('layout_observation'):
+            check_pointer(layout_rec['layout_observation'])
     if (continuation_root/'verified-search-continuation.json').exists() or inspected.get('verified_search_continuation'):
         nr.require(bool(inspected.get('verified_search_continuation')),'MANUAL_VERIFIED_SEARCH_CHAIN_CHANGED')
         validate_verified_search(inspected)
@@ -930,7 +1031,7 @@ def main():
     s.add_argument('--parent-project',type=Path)
     s=sub.add_parser('inspect-active');s.add_argument('--project',type=Path,required=True);s.add_argument('--binding',required=True);s.add_argument('--user',type=Path,required=True)
     s.add_argument('--parent-project',type=Path)
-    s=sub.add_parser('finish-inspection');s.add_argument('--attempt',type=Path,required=True);s.add_argument('--verify-focus',action='store_true')
+    s=sub.add_parser('finish-inspection');s.add_argument('--attempt',type=Path,required=True);s.add_argument('--verify-focus',action='store_true');s.add_argument('--layout-observation',type=Path)
     s=sub.add_parser('probe-note');s.add_argument('--inspection',type=Path,required=True);s.add_argument('--url',required=True)
     s=sub.add_parser('probe-search');s.add_argument('--inspection',type=Path,required=True);s.add_argument('--task',required=True)
     s=sub.add_parser('finish-search');s.add_argument('--inspection',type=Path,required=True);s.add_argument('--layout-observation',type=Path)
@@ -943,7 +1044,7 @@ def main():
     if a.command=='diagnose-active':result=diagnose_active(a.project,a.binding,a.authorization)
     elif a.command=='inspect':result=inspect(a.project,a.binding,a.metadata,a.user,a.parent_project)
     elif a.command=='inspect-active':result=inspect_active(a.project,a.binding,a.user,a.parent_project)
-    elif a.command=='finish-inspection':result=finish_inspection(a.attempt,a.verify_focus)
+    elif a.command=='finish-inspection':result=finish_inspection(a.attempt,a.verify_focus,a.layout_observation)
     elif a.command=='probe-search':result=probe_search(a.inspection,a.task)
     elif a.command=='finish-search':result=finish_search(a.inspection,a.layout_observation)
     elif a.command=='resume-verified-search':result=resume_verified_search(a.inspection,a.user)

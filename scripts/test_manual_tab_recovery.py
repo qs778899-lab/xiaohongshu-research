@@ -893,4 +893,91 @@ class ManualTabTests(unittest.TestCase):
         with self.mocks(),self.assertRaisesRegex(bridge.BridgeError,'ALREADY_ATTEMPTED'):
             m.inspect_active(self.p,'old',self.user)
 
+    def test_inspect_search_falls_back_to_allow_unsettled_page1_without_navigation(self):
+        capture_kwargs=[]
+        case=self
+        class OccludedDriver:
+            def __init__(self,*args):pass
+            def close(self):pass
+            def call(self,action,b=None,role=None,**kw):
+                case.calls.append(action)
+                if action=='adopt_user_tab':return {'page':'A'*32,'url':case.url,'owned':False,'chromeTabId':11,'windowId':22}
+                if action=='identity':return {'uid':case.uid,'url':case.url,'page':'A'*32,'visible':False}
+                if action=='capture':
+                    capture_kwargs.append(dict(kw))
+                    if kw.get('allowUnsettledPage1') is True:
+                        return dict(case.capture,layoutUnsettledPage1Only=True)
+                    raise bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED')
+                raise AssertionError(action)
+        with self.mocks(),patch.object(bridge,'Driver',OccludedDriver):
+            result=m.inspect(self.p,'old',self.meta,self.user)
+        self.assertFalse(result['collection_permitted'])
+        self.assertEqual(len(capture_kwargs),2)
+        self.assertNotIn('allowUnsettledPage1',capture_kwargs[0])
+        self.assertTrue(capture_kwargs[1].get('allowUnsettledPage1'))
+        self.assertNotIn('navigate',self.calls)
+
+    def test_finish_inspection_recovers_post_identity_background_layout_and_attests(self):
+        # Create a proven post-identity BACKGROUND_LAYOUT_UNSETTLED failure (as from an older driver/run).
+        case=self
+        class AlwaysUnsettledDriver:
+            def __init__(self,*args):pass
+            def close(self):pass
+            def call(self,action,b=None,role=None,**kw):
+                case.calls.append(action)
+                if action=='adopt_user_tab':return {'page':'A'*32,'url':case.url,'owned':False,'chromeTabId':11,'windowId':22}
+                if action=='identity':return {'uid':case.uid,'url':case.url,'page':'A'*32,'visible':False}
+                if action=='capture':raise bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED')
+                raise AssertionError(action)
+        with self.mocks(),patch.object(bridge,'Driver',AlwaysUnsettledDriver):
+            with self.assertRaisesRegex(bridge.BridgeError,'BACKGROUND_LAYOUT_UNSETTLED'):
+                m.inspect(self.p,'old',self.meta,self.user)
+        attempt_file=next((self.p/'bridge/manual-tab-recoveries').glob('*/attempt.json'))
+        root=attempt_file.parent
+        self.assertTrue((root/'adopted.json').exists() and (root/'identity.json').exists())
+        self.assertFalse((root/'inspection.json').exists())
+        note_url=self.capture['cards'][0]['url']
+        class RecoveryDriver:
+            url=case.url
+            def __init__(self,*args):pass
+            def close(self):pass
+            def call(self,action,b=None,role=None,**kw):
+                case.calls.append(action)
+                if action=='metadata':return {'page':'A'*32,'url':self.url}
+                if action=='identity':return {'uid':case.uid,'url':self.url,'page':'A'*32,'visible':False}
+                if action=='navigate':RecoveryDriver.url=kw['url'];return {'url':RecoveryDriver.url,'navigationSubmitted':True}
+                if action=='capture':
+                    if kw['stage']=='search':
+                        if kw.get('allowUnsettledPage1') is True:return dict(case.capture,layoutUnsettledPage1Only=True)
+                        raise bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED')
+                    return {'uid':case.uid,'url':self.url,'stage':'body','title':'Synthetic note',
+                            'body':'Verified public body text','authors':[{'name':'Author','url':'https://www.xiaohongshu.com/user/profile/'+'8'*24}]}
+                raise AssertionError(action)
+        before_nav=self.calls.count('navigate')
+        with self.mocks(),patch.object(bridge,'Driver',RecoveryDriver),patch.object(m.time,'sleep'):
+            finished=m.finish_inspection(attempt_file)
+            self.assertFalse(finished['collection_permitted'])
+            self.assertEqual(self.calls.count('navigate'),before_nav)
+            # Strictly single-use.
+            with self.assertRaisesRegex(bridge.BridgeError,'ALREADY_COMPLETED'):
+                m.finish_inspection(attempt_file)
+            probed=m.probe_note(finished['inspection'],note_url)
+            review=self.put('layout-review.json',{'reader':'gemini','reviewed':True,'body_read':True,
+                'capture_sha256':probed['capture']['sha256'],'summary':'Read title, author and body.',
+                'positions':['/title','/body','/authors'],'comments_read':False,'media_read':False})
+            granted=m.attest(probed['probe'],review,'manual-layout-recovered')
+        self.assertEqual(granted['state'],'ready')
+        self.assertTrue(granted['stops_unchanged'])
+
+    def test_finish_inspection_layout_rejects_missing_identity_or_changed_url_or_access_stop(self):
+        # Missing adopted/identity cannot use layout continuation.
+        f=self.failed_focus_fixture()
+        (f.parent/'inspection-failure.json').write_text(json.dumps({'error':'BACKGROUND_LAYOUT_UNSETTLED','at':'2026-11-11T01:05:00+00:00'}))
+        with self.mocks(),self.assertRaisesRegex(bridge.BridgeError,'IDENTITY_REQUIRED'):
+            m.finish_inspection(f)
+        # Tampered failure error (ACCESS_STOP) stays rejected.
+        (f.parent/'inspection-failure.json').write_text(json.dumps({'error':'ACCESS_STOP','at':'2026-11-11T01:05:00+00:00'}))
+        with self.mocks(),self.assertRaisesRegex(bridge.BridgeError,'PREBIND_FOCUS'):
+            m.finish_inspection(f)
+
 if __name__=='__main__':unittest.main()

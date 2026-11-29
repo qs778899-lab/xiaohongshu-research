@@ -102,9 +102,11 @@ CDP 元数据有时不返回 Chrome 窗口编号，不能用空值覆盖先前�
 
 已在授权账号完成新页、搜索、正常正文及回执核验；这只验证新项目接入，不表示搜索末尾、全部评论或媒体范围完成。
 
-### 聚焦检查失败后的单次接续
+### 聚焦检查或遮挡布局失败后的单次接续
 
 仅当原 `inspection-failure.json` 精确为 `USER_TAB_NOT_FOCUSED`、尚无绑定或身份读取产物时，在原授权窗口实际前置后，可用 `finish-inspection --attempt 原attempt.json` 接续同一次准备。它在任何浏览器操作前独占登记一次接续，复核原始凭据、父绑定、共享账号锁及所有 STOP；原驱动仍检查精确标签、网址、选中窗口和锁定版本。原失败及消费记录保留，不创建新标签、不更换项目或账号。成功只产生 inspection，仍需真实搜索、正常正文与审读核验。任何未知结果、访问限制或已开始绑定均不适用。第二次仍精确为绑定前焦点失败时，普通接续保持拒绝；已完成焦点诊断后可显式运行一次 `finish-inspection --attempt 原attempt.json --verify-focus`。它先只读核对原配置最近聚焦窗口的精确标签，只有原 tabId、windowId、URL、active 全部一致才登记额外一次接续，随后原驱动重新检查焦点并绑定。此前失败、消费记录和全部 STOP 原样保留；此额外接续也不可重放。实时元数据仍不匹配时不执行绑定或导航。
+
+若 `inspect` / `inspect-active` 已完成同标签绑定与同账号身份校验（`adopted.json` 与 `identity.json` 均一致且无访问限制），仅因窗口被遮挡而在读取首屏搜索卡片时报 `BACKGROUND_LAYOUT_UNSETTLED` 或 `CONTENT_LOADING`：`inspect` 与搜索探针现在会自动在同页只读降级 `allowUnsettledPage1` 读取首屏搜索卡片（不导航、不放宽验证码/登录/账号/目标校验）；对已归档的同类失败，可直接执行单次 `finish-inspection --attempt 原attempt.json`（可选附带 `--layout-observation OBS`），在不导航的前提下复核实时元数据与同账号身份后只读补读该搜索页，再继续正常帖子探针、审读与 `attest`。访问限制、身份或网址变化、已生成 `inspection.json` 或重复调用均拒绝。
 
 ### 已有专项的独立标签重新接续
 
