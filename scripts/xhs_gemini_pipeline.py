@@ -200,6 +200,90 @@ def _update_discoveries(project: Path, *, task_id: str, stage: str, source_hashe
     legacy.write_json(path, data)
 
 
+def auto_attach_observed_sources(project: Path, *, task_ids: list[str] | None = None) -> dict:
+    """Attach already-captured raw snapshots to pending non-search tasks missing an observed URL."""
+    project = Path(project).resolve()
+    raw_dir = project / 'bridge' / 'raw'
+    if not raw_dir.is_dir() or raw_dir.is_symlink():
+        return {'attached': 0, 'items': []}
+    selected = set(task_ids) if task_ids is not None else None
+    needing: list[tuple[str, str, str]] = []
+    with xp.project_lock(project):
+        db = _open_project(project)
+        try:
+            dispatch = native.dispatch_snapshot(db)
+            for row in db.db.execute("SELECT id FROM tasks WHERE kind='native' AND status='pending' ORDER BY priority, id"):
+                tid = row['id']
+                if selected is not None and tid not in selected:
+                    continue
+                task = db.task(tid, native_dispatch=dispatch)
+                p = task['payload']
+                stage = p.get('stage')
+                target = p.get('target') or ''
+                if stage not in (bridge.STAGES - {'search'}) or not HEX_24_RE.fullmatch(target):
+                    continue
+                fault = (p.get('bridge') or {}).get('fault') or {}
+                if fault.get('hold') and fault.get('code') != 'OBSERVED_SOURCE_URL_REQUIRED':
+                    continue
+                if fault.get('code') != 'OBSERVED_SOURCE_URL_REQUIRED':
+                    try:
+                        bridge.observed_url(project, task)
+                        continue
+                    except bridge.BridgeError:
+                        pass
+                needing.append((tid, stage, target))
+        finally:
+            db.close()
+    if not needing:
+        return {'attached': 0, 'items': []}
+    raw_files = sorted(
+        (fp for fp in raw_dir.iterdir() if fp.is_file() and not fp.is_symlink() and fp.suffix == '.json'),
+        key=lambda fp: fp.stat().st_mtime,
+        reverse=True,
+    )
+    wanted_targets = {target for _, _, target in needing}
+    # Index candidate raw files mentioning any wanted target ID (signed URL preferred).
+    best_source: dict[tuple[str, str], tuple[int, Path]] = {}
+    for fp in raw_files:
+        try:
+            text = fp.read_text(encoding='utf-8')
+        except (OSError, UnicodeError):
+            continue
+        matched_targets = [tgt for tgt in wanted_targets if tgt in text]
+        if not matched_targets:
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        for tid, stage, target in needing:
+            if target not in matched_targets:
+                continue
+            key = (stage, target)
+            if key in best_source and best_source[key][0] == 2:
+                continue
+            obs = bridge.exact_target_observed_urls(data, stage, target)
+            if not obs:
+                continue
+            has_token = any('xsec_token=' in o.get('normalized_url', '') for o in obs)
+            score = 2 if has_token else 1
+            if key not in best_source or score > best_source[key][0]:
+                best_source[key] = (score, fp)
+    attached: list[dict] = []
+    for tid, stage, target in needing:
+        hit = best_source.get((stage, target))
+        if not hit:
+            continue
+        try:
+            res = bridge.attach_source(project, tid, str(hit[1]))
+            attached.append({'task_id': tid, 'stage': stage, 'target': target,
+                             'source_file': str(hit[1]), 'url': res.get('url', ''),
+                             'source_fault_resolved': res.get('source_fault_resolved', False)})
+        except Exception:
+            continue
+    return {'attached': len(attached), 'items': attached}
+
+
 def _enqueue_downstream(db: xp.Project, project: Path, *, stage: str, task: dict,
                         triage_cards: list[dict] | None = None, triage_result: dict | None = None,
                         body_result: dict | None = None, discovered_queries: list[str] | None = None,
@@ -224,16 +308,29 @@ def _enqueue_downstream(db: xp.Project, project: Path, *, stage: str, task: dict
                 'next': f'Gemini triaged include ({dec["reason"][:120]}); collect full note body.',
             })
     elif stage == 'body' and body_result:
-        if body_result.get('relevant') or body_result.get('should_collect_comments'):
-            hashes = (task['payload'].get('bridge') or {}).get('hashes') or []
-            if hashes:
-                src = str(project / 'bridge' / 'raw' / (hashes[-1] + '.json'))
-                if Path(src).is_file():
-                    target = task['payload']['target']
-                    units.append({'stage': 'roots', 'target': target, 'priority': 20, 'sources': [src],
-                                  'next': 'Gemini body review marked relevant/comment-worthy; collect root comments.'})
-                    units.append({'stage': 'replies', 'target': target, 'priority': 25, 'sources': [src],
-                                  'next': 'Collect nested replies after root comments.'})
+        hashes = (task['payload'].get('bridge') or {}).get('hashes') or []
+        src = str(project / 'bridge' / 'raw' / (hashes[-1] + '.json')) if hashes else ''
+        if src and Path(src).is_file():
+            if body_result.get('relevant') or body_result.get('should_collect_comments'):
+                target = task['payload']['target']
+                units.append({'stage': 'roots', 'target': target, 'priority': 20, 'sources': [src],
+                              'next': 'Gemini body review marked relevant/comment-worthy; collect root comments.'})
+                units.append({'stage': 'replies', 'target': target, 'priority': 25, 'sources': [src],
+                              'next': 'Collect nested replies after root comments.'})
+            if body_result.get('relevant') and body_result.get('discovered_authors'):
+                try:
+                    raw_data = json.loads(Path(src).read_text(encoding='utf-8'))
+                except (OSError, ValueError, UnicodeError):
+                    raw_data = None
+                if isinstance(raw_data, dict):
+                    seen_uids: set[str] = set()
+                    for uid in body_result.get('discovered_authors') or []:
+                        if not isinstance(uid, str) or not HEX_24_RE.fullmatch(uid) or uid in seen_uids:
+                            continue
+                        seen_uids.add(uid)
+                        if bridge.exact_target_observed_urls(raw_data, 'author', uid):
+                            units.append({'stage': 'author', 'target': uid, 'priority': 35, 'sources': [src],
+                                          'next': 'Gemini body review discovered relevant author with observed profile URL.'})
     if auto_expand_queries and round_id is None and discovered_queries and expand_budget is not None and expand_budget[0] > 0:
         hashes = (task['payload'].get('bridge') or {}).get('hashes') or []
         src = str(project / 'bridge' / 'raw' / (hashes[-1] + '.json')) if hashes else ''
@@ -506,6 +603,15 @@ def _select_sticky_task(rows: list[dict], active_note: str | None, *,
             t['id'],
         ))
         return rows[0]
+    if task_rank:
+        rows.sort(key=lambda t: (
+            task_rank.get(t['id'], 10**9),
+            STAGE_COLLECT_ORDER.get(t['payload'].get('stage'), 99),
+            t.get('turn', 0),
+            t.get('priority', 50),
+            t['id'],
+        ))
+        return rows[0]
     rows.sort(key=lambda t: (STAGE_COLLECT_ORDER.get(t['payload'].get('stage'), 99),
                              t.get('turn', 0), t.get('priority', 50), t['id']))
     return rows[0]
@@ -517,11 +623,14 @@ def _pick_next_collect_task(db: xp.Project, binding: dict, *, round_id: str | No
                             task_ids: list[str] | None = None,
                             search_round_robin: bool = False,
                             max_pages_per_search: int | None = None,
-                            search_task_counts: dict[str, int] | None = None) -> tuple[dict | None, int]:
+                            search_task_counts: dict[str, int] | None = None,
+                            max_pages_per_thread: int | None = None,
+                            thread_task_counts: dict[str, int] | None = None) -> tuple[dict | None, int]:
     allowed = set(rounds.task_ids(db, round_id)) if round_id else None
     selected_ids = set(task_ids) if task_ids is not None else None
     task_rank = {tid: i for i, tid in enumerate(task_ids)} if task_ids is not None else None
     counts = search_task_counts or {}
+    t_counts = thread_task_counts or {}
     dispatch = native.dispatch_snapshot(db)
     allrows = [db.task(r[0], native_dispatch=dispatch) for r in db.db.execute("SELECT id FROM tasks WHERE kind='native'")]
     pending_reviews = sum(
@@ -544,6 +653,8 @@ def _pick_next_collect_task(db: xp.Project, binding: dict, *, round_id: str | No
         if allowed is not None and t['id'] not in allowed:
             continue
         if stage == 'search' and max_pages_per_search is not None and counts.get(t['id'], 0) >= max_pages_per_search:
+            continue
+        if stage in {'roots', 'replies'} and max_pages_per_thread is not None and t_counts.get(t['id'], 0) >= max_pages_per_thread:
             continue
         if stage in {'roots', 'replies'}:
             t = bridge.sync_shared_comment_stall(db, t)
@@ -582,7 +693,9 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                  max_expanded_queries: int = 0, include_media: bool = False,
                  stages: set[str] | None = None, task_ids: list[str] | None = None,
                  search_round_robin: bool = False, max_pages_per_search: int | None = None,
+                 max_pages_per_thread: int | None = None,
                  allow_unsettled_page1: bool = False,
+                 auto_attach_sources: bool = True, auto_recheck: bool = True,
                  deep_options: dict | None = None, client: gc.GeminiClient | None = None,
                  driver=None, emit=None, clock=time.monotonic, sleep=time.sleep) -> dict:
     """Run dual-track async collection + parallel Gemini review (or collect-only / review-only)."""
@@ -592,6 +705,8 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
         raise legacy.ResearchError('Invalid pipeline budget or pacing interval')
     if max_pages_per_search is not None and (not isinstance(max_pages_per_search, int) or not 1 <= max_pages_per_search <= 50):
         raise legacy.ResearchError('Invalid max_pages_per_search budget')
+    if max_pages_per_thread is not None and (not isinstance(max_pages_per_thread, int) or not 1 <= max_pages_per_thread <= 50):
+        raise legacy.ResearchError('Invalid max_pages_per_thread budget')
     if not 1 <= review_workers <= 16 or max_review_backlog < 1:
         raise legacy.ResearchError('Invalid reviewer worker count or backlog threshold')
 
@@ -704,13 +819,22 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
             stats['stop_reason'] = 'paused_requested'
             collector_done.set()
             return
-        b = bridge.load_binding(project, binding_name)
+        if auto_attach_sources:
+            att = auto_attach_observed_sources(project, task_ids=task_ids)
+            if att['attached']:
+                stats['sources_attached'] = att['attached']
+                record_event({'event': 'observed_sources_attached', 'count': att['attached'],
+                              'task_ids': [i['task_id'] for i in att['items']]})
+        active_binding = binding_name
+        auto_recheck_used = False
+        b = bridge.load_binding(project, active_binding)
         owned_driver = driver is None
         drv = driver or bridge.Driver(b['runtime'])
         validated_deep = bridge._validate_deep_options(deep_options or DEFAULT_DEEP_OPTIONS)
         active_note: str | None = None
         idle_polls = 0
         search_task_counts: dict[str, int] = {}
+        thread_task_counts: dict[str, int] = {}
         try:
             while stats['units_collected'] < units and clock() - started < max_seconds:
                 if pause_file.exists():
@@ -722,13 +846,15 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                 with db_lock, xp.project_lock(project):
                     db = _open_project(project)
                     try:
-                        b = bridge.load_binding(project, binding_name)
+                        b = bridge.load_binding(project, active_binding)
                         task, pending_reviews = _pick_next_collect_task(
                             db, b, round_id=round_id, include_media=include_media,
                             active_note=active_note, stages=stages, task_ids=task_ids,
                             search_round_robin=search_round_robin,
                             max_pages_per_search=max_pages_per_search,
-                            search_task_counts=search_task_counts)
+                            search_task_counts=search_task_counts,
+                            max_pages_per_thread=max_pages_per_thread,
+                            thread_task_counts=thread_task_counts)
                     finally:
                         db.close()
                 if pending_reviews >= max_review_backlog:
@@ -763,7 +889,7 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                         with db_lock, xp.project_lock(project):
                             db = _open_project(project)
                             try:
-                                r = collect_inventory(db, binding_name, task, drv)
+                                r = collect_inventory(db, active_binding, task, drv)
                             finally:
                                 db.close()
                     else:
@@ -786,16 +912,17 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                                     finally:
                                         db.close()
                             except Exception as exc:
-                                bridge.save_failure(project, binding_name, b, exc, keys)
+                                bridge.save_failure(project, active_binding, b, exc, keys)
                                 raise
                             b['state'] = 'ready'
                             b['last_success'] = {'task': task['id'], 'at': legacy.now()}
-                            bridge.save_binding(project, binding_name, b)
+                            bridge.save_binding(project, active_binding, b)
                 except legacy.CollectionBusy:
                     sleep(min(interval, 2.0))
                     continue
                 except legacy.ResearchError as exc:
                     reason = 'SHARED_STOP' if isinstance(exc, legacy.StopRun) else getattr(exc, 'code', 'CONNECTOR_ERROR')
+                    stop_detail = str(exc)
                     if reason in bridge.LOCAL_FAULTS:
                         with db_lock, xp.project_lock(project):
                             db = _open_project(project)
@@ -804,11 +931,40 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                             finally:
                                 db.close()
                         r = {'local_gap': reason}
+                    elif (isinstance(exc, legacy.StopRun) and stop_detail == 'MANUAL_VALIDATOR_CHANGED'
+                          and auto_recheck and not auto_recheck_used):
+                        auto_recheck_used = True
+                        try:
+                            import xhs_manual_tab_recovery as manual_recovery
+                            rechecked = manual_recovery.auto_recheck(project, active_binding)
+                            prev_binding = active_binding
+                            active_binding = rechecked['binding']
+                            stats['active_binding'] = active_binding
+                            stats['auto_rechecked_from'] = prev_binding
+                            record_event({'event': 'auto_recheck_succeeded', 'previous_binding': prev_binding,
+                                          'active_binding': active_binding, 'reason': stop_detail,
+                                          'task_id': task['id']})
+                            continue
+                        except Exception as re_exc:
+                            access_stopped.set()
+                            stop_event.set()
+                            stats['stop_reason'] = reason
+                            stats['stop_detail'] = stop_detail
+                            stats['auto_recheck_error'] = gc.sanitize_error_text(str(re_exc))
+                            record_event({'event': 'access_stop_or_blocked', 'reason': reason,
+                                          'stop_detail': stop_detail,
+                                          'auto_recheck_error': stats['auto_recheck_error'],
+                                          'task_id': task['id']})
+                            break
                     else:
                         access_stopped.set()
                         stop_event.set()
                         stats['stop_reason'] = reason
-                        record_event({'event': 'access_stop_or_blocked', 'reason': reason, 'task_id': task['id']})
+                        if stop_detail and stop_detail != reason:
+                            stats['stop_detail'] = stop_detail
+                        record_event({'event': 'access_stop_or_blocked', 'reason': reason,
+                                      **({'stop_detail': stop_detail} if stop_detail and stop_detail != reason else {}),
+                                      'task_id': task['id']})
                         break
 
                 with db_lock, xp.project_lock(project):
@@ -822,6 +978,8 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                     active_note = task['payload']['target']
                 if stage == 'search':
                     search_task_counts[task['id']] = search_task_counts.get(task['id'], 0) + 1
+                if stage in {'roots', 'replies'}:
+                    thread_task_counts[task['id']] = thread_task_counts.get(task['id'], 0) + 1
                 stats['units_collected'] += 1
                 record_event({'event': 'unit_collected', 'task_id': task['id'], 'stage': stage,
                               'target': task['payload']['target'], 'elapsed_s': round(clock() - unit_start, 3),
@@ -870,11 +1028,11 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
 
 def export_review_batch(project: Path, output_path: Path, *, limit: int = 8,
                         round_id: str | None = None, include_media: bool = True,
-                        packet_limit: int = 150) -> dict:
+                        packet_limit: int = 150, overwrite: bool = False) -> dict:
     """Export unread review packets for Antigravity run_workflow parallel subagent review."""
     project = Path(project).resolve()
     out = Path(output_path)
-    if out.exists() or out.is_symlink():
+    if out.is_symlink() or (out.exists() and not overwrite):
         raise legacy.ResearchError('Export destination already exists; pick a unique file')
     with xp.project_lock(project):
         db = _open_project(project)
@@ -1218,8 +1376,14 @@ def main() -> int:
                    help='Rotate fairly across ready search queries instead of exhausting one query first')
     r.add_argument('--max-pages-per-search', type=int, default=None,
                    help='Cap pages collected per search task in this run')
+    r.add_argument('--max-pages-per-thread', type=int, default=None,
+                   help='Cap pages collected per comment thread (roots/replies) task in this run')
     r.add_argument('--allow-unsettled-page1', action='store_true',
                    help='Allow page-1 default-sort search card extraction when background masonry layout is unsettled.')
+    r.add_argument('--auto-attach-sources', action=argparse.BooleanOptionalAction, default=True,
+                   help='Automatically attach already-captured observed URLs to pending tasks missing one.')
+    r.add_argument('--auto-recheck', action=argparse.BooleanOptionalAction, default=True,
+                   help='Automatically run read-only same-page recheck+attest once on MANUAL_VALIDATOR_CHANGED.')
     r.add_argument('--fast-model')
     r.add_argument('--deep-model')
     r.add_argument('--vision-model')
@@ -1230,6 +1394,10 @@ def main() -> int:
     ex.add_argument('--limit', type=int, default=8)
     ex.add_argument('--round', dest='round_id')
     ex.add_argument('--include-media', action=argparse.BooleanOptionalAction, default=True)
+    ex.add_argument('--overwrite', action='store_true', help='Overwrite existing output JSON file if present.')
+
+    rp = sub.add_parser('repair-observed-urls')
+    rp.add_argument('--task-list', type=Path, help='Optional JSON file restricting task IDs to repair')
 
     cm = sub.add_parser('commit-review-batch')
     cm.add_argument('--file', required=True, type=Path)
@@ -1249,9 +1417,16 @@ def main() -> int:
         result = doctor(args.project, args.binding)
     elif args.command == 'status':
         result = pipeline_status(args.project, round_id=args.round_id)
+    elif args.command == 'repair-observed-urls':
+        explicit_ids = None
+        if args.task_list:
+            from xhs_batch import parse_task_ids
+            explicit_ids = parse_task_ids(args.task_list)
+        result = auto_attach_observed_sources(args.project, task_ids=explicit_ids)
     elif args.command == 'export-review-batch':
         result = export_review_batch(args.project, args.output, limit=args.limit,
-                                     round_id=args.round_id, include_media=args.include_media)
+                                     round_id=args.round_id, include_media=args.include_media,
+                                     overwrite=args.overwrite)
     elif args.command == 'commit-review-batch':
         result = commit_review_batch(args.project, args.file, auto_enqueue=args.auto_enqueue,
                                      round_id=args.round_id)
@@ -1284,7 +1459,10 @@ def main() -> int:
             auto_expand_queries=args.auto_expand_queries, max_expanded_queries=args.max_expanded_queries,
             include_media=args.include_media, stages=stage_filter, task_ids=explicit_ids,
             search_round_robin=args.search_round_robin, max_pages_per_search=args.max_pages_per_search,
-            allow_unsettled_page1=args.allow_unsettled_page1, client=cli,
+            max_pages_per_thread=args.max_pages_per_thread,
+            allow_unsettled_page1=args.allow_unsettled_page1,
+            auto_attach_sources=args.auto_attach_sources, auto_recheck=args.auto_recheck,
+            client=cli,
             emit=lambda ev: print(json.dumps(ev, ensure_ascii=False), flush=True),
         )
     print(json.dumps(result, ensure_ascii=False, indent=2))

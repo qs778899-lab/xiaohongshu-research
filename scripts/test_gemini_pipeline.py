@@ -406,6 +406,116 @@ class GeminiPipelineTests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_auto_attach_observed_sources_resolves_held_author_task_and_enqueues_discovered_author(self):
+        uid = '5' * 24
+        profile_url = f'https://www.xiaohongshu.com/user/profile/{uid}?xsec_token=tok_author&xsec_source=pc_user'
+        db = xp.Project(self.root / 'project')
+        try:
+            # Create a body raw snapshot that observes the signed author profile URL.
+            src_note = self.root / 'note-author-src.json'
+            src_note.write_text(json.dumps({'url': URL1}))
+            m = self.root / 'author-manifest.json'
+            m.write_text(json.dumps({'units': [
+                {'stage': 'body', 'target': NOTE1, 'sources': [str(src_note)], 'next': 'body'},
+                {'stage': 'author', 'target': uid, 'sources': [str(src_note)], 'next': 'author'},
+            ]}))
+            body_tid, author_tid = native.import_manifest(db, m)['task_ids']
+            stored = bridge.store_capture(db, db.task(body_tid), {
+                'url': URL1, 'title': 'note', 'body': 'body text',
+                'authors': [{'name': 'PatientA', 'url': profile_url}], 'media': [], 'visible': True,
+            })
+            # Simulate author task previously held due to OBSERVED_SOURCE_URL_REQUIRED.
+            bridge.hold_task(db, author_tid, 'OBSERVED_SOURCE_URL_REQUIRED')
+            # Also verify _enqueue_downstream auto-enqueues discovered_authors with observed profile URL.
+            uid2 = '6' * 24
+            profile_url2 = f'https://www.xiaohongshu.com/user/profile/{uid2}?xsec_token=tok2&xsec_source=pc_user'
+            stored2 = bridge.store_capture(db, db.task(body_tid), {
+                'url': URL1, 'title': 'note', 'body': 'body text',
+                'authors': [{'name': 'PatientB', 'url': profile_url2}], 'media': [], 'visible': True,
+            })
+            enq = gp._enqueue_downstream(
+                db, self.root / 'project', stage='body', task=db.task(body_tid),
+                body_result={'relevant': True, 'should_collect_comments': False, 'discovered_authors': [uid2]},
+                auto_enqueue=True,
+            )
+            self.assertTrue(any(db.task(tid)['payload']['stage'] == 'author' and db.task(tid)['payload']['target'] == uid2 for tid in enq))
+        finally:
+            db.close()
+        repaired = gp.auto_attach_observed_sources(self.root / 'project')
+        self.assertEqual(repaired['attached'], 1)
+        self.assertEqual(repaired['items'][0]['task_id'], author_tid)
+        self.assertTrue(repaired['items'][0]['source_fault_resolved'])
+        db = xp.Project(self.root / 'project')
+        try:
+            url = bridge.observed_url(self.root / 'project', db.task(author_tid))
+            self.assertIn('xsec_token=tok_author', url)
+        finally:
+            db.close()
+
+    def test_task_list_order_max_pages_per_thread_and_export_overwrite(self):
+        db = xp.Project(self.root / 'project')
+        try:
+            src1 = self.root / 's1.json'; src1.write_text(json.dumps({'url': URL1}))
+            src2 = self.root / 's2.json'; src2.write_text(json.dumps({'url': URL2}))
+            m = self.root / 'order-manifest.json'
+            m.write_text(json.dumps({'units': [
+                {'stage': 'body', 'target': NOTE1, 'sources': [str(src1)], 'next': 'b1', 'priority': 10},
+                {'stage': 'body', 'target': NOTE2, 'sources': [str(src2)], 'next': 'b2', 'priority': 50},
+            ]}))
+            t1, t2 = native.import_manifest(db, m)['task_ids']
+            # Explicit task_ids places t2 before t1 despite priority 50 > 10.
+            picked, _ = gp._pick_next_collect_task(
+                db, self.binding, round_id=None, include_media=False, active_note=None, task_ids=[t2, t1],
+            )
+            self.assertEqual(picked['id'], t2)
+            # Test max_pages_per_thread caps roots task when thread_task_counts hits cap.
+            m2 = self.root / 'roots-cap.json'
+            m2.write_text(json.dumps({'units': [{'stage': 'roots', 'target': NOTE1, 'sources': [str(src1)], 'next': 'r1'}]}))
+            r1 = native.import_manifest(db, m2)['task_ids'][0]
+            picked_r, _ = gp._pick_next_collect_task(
+                db, self.binding, round_id=None, include_media=False, active_note=None,
+                task_ids=[r1], max_pages_per_thread=1, thread_task_counts={r1: 1},
+            )
+            self.assertIsNone(picked_r)
+        finally:
+            db.close()
+        out = self.root / 'overwrite-batch.json'
+        gp.export_review_batch(self.root / 'project', out, limit=5)
+        with self.assertRaises(legacy.ResearchError):
+            gp.export_review_batch(self.root / 'project', out, limit=5)
+        res = gp.export_review_batch(self.root / 'project', out, limit=5, overwrite=True)
+        self.assertEqual(res['output'], str(out))
+
+    def test_manual_validator_changed_triggers_single_auto_recheck_and_continues(self):
+        import contextlib
+        driver = SyntheticDriver()
+        # Copy binding alpha -> alpha-r2 so auto_recheck return switches cleanly.
+        bridge.save_binding(self.root / 'project', 'alpha-r2', dict(self.binding, binding_name='alpha-r2'))
+        real_lease = bridge.lease
+        calls = {'n': 0}
+
+        @contextlib.contextmanager
+        def flaky_lease(project, b):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise legacy.StopRun('MANUAL_VALIDATOR_CHANGED')
+            with real_lease(project, b) as keys:
+                yield keys
+
+        import xhs_manual_tab_recovery as manual_recovery
+        with patch.object(bridge, 'lease', flaky_lease), \
+             patch.object(manual_recovery, 'auto_recheck', return_value={'binding': 'alpha-r2', 'state': 'ready'}) as rec_mock:
+            summary = gp.run_pipeline(
+                self.root / 'project', 'alpha', mode='collect-only',
+                units=1, max_seconds=60, interval=3.0, jitter=0.0,
+                driver=driver, sleep=lambda _s: None,
+            )
+        rec_mock.assert_called_once()
+        self.assertFalse(summary['access_stopped'])
+        self.assertEqual(summary['units_collected'], 1)
+        self.assertEqual(summary['active_binding'], 'alpha-r2')
+        self.assertEqual(summary['auto_rechecked_from'], 'alpha')
+
 
 if __name__ == '__main__':
     unittest.main()

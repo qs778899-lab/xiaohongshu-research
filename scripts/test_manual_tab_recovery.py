@@ -1075,4 +1075,60 @@ class ManualTabTests(unittest.TestCase):
             attested=m.attest(probed['probe'],rev,'manual-search-rechecked')
             self.assertEqual(attested['state'],'ready')
 
+    def test_recheck_and_auto_recheck_after_roots_or_replies_uses_saved_body_snapshot(self):
+        result,b=self.create_grant_fixture()
+        later_id='c'*24
+        later_url=f'https://www.xiaohongshu.com/explore/{later_id}?xsec_token=tok&xsec_source=pc_feed'
+        author_url='https://www.xiaohongshu.com/user/profile/'+'5'*24
+        later_cap={'stage':'body','url':later_url,'uid':b['account_uid'],'title':'Progressed comment note',
+                   'body':'Verified normal body read before roots/replies','authors':[{'name':'Author','url':author_url}]}
+        # Store body task + raw snapshot + committed body review in project.sqlite3,
+        # while web_validation still points to the earlier attested note (as happens after roots/replies).
+        src=self.put('later-src.json',{'url':later_url})
+        manifest=self.put('later-manifest.json',{'units':[{'stage':'body','target':later_id,'sources':[str(src)],'next':'read'}]})
+        import xhs_native as native
+        db=m.xp.Project(self.p,create=True)
+        try:
+            tid=native.import_manifest(db,manifest)['task_ids'][0]
+            stored=bridge.store_capture(db,db.task(tid),later_cap)
+            ev={'task_id':tid,'target':later_id,'action':'read','stage':'body','reviewed':True,
+                'reviewer':'gemini','summary':'Committed genuine review for progressed note'}
+            db.db.execute(
+                'INSERT INTO native_events(id,task_id,action,outcome,receipt,artifact,sha256,at) VALUES(?,?,?,?,?,?,?,?)',
+                ('ev-1',tid,'read','ready',m.xp.dumps(ev),'art','0'*64,'2026-11-29T05:00:00+00:00')
+            )
+            db.db.commit()
+        finally:
+            db.close()
+        b['tabs']['detail']['last_url']=later_url
+        b['tabs']['search']['last_url']=later_url
+        # ACCESS_STOP must still be rejected.
+        b['last_error']={'code':'ACCESS_STOP','at':'2026-11-29T05:01:00+00:00'}
+        bridge.save_binding(self.p,'manual',b)
+        with self.assertRaisesRegex(bridge.BridgeError,'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED'):
+            m.recheck(self.p,'manual')
+        # Clearing to benign local/no error allows read-only auto-recheck + re-attest.
+        b['last_error']=None
+        bridge.save_binding(self.p,'manual',b)
+        calls=[]
+        class Driver:
+            def __init__(self,*args):pass
+            def close(self):pass
+            def call(self,action,*args,**kwargs):
+                calls.append(action)
+                if action in {'metadata','identity'}:
+                    return {'page':'A'*32,'url':later_url,'uid':b['account_uid']}
+                if action=='capture':return later_cap
+                raise AssertionError(action)
+        @contextlib.contextmanager
+        def lock(*args):yield ['k']
+        with patch.object(bridge,'Driver',Driver),patch.object(m.nr,'locked_stops',lock),\
+             patch.object(m.nr,'current_stops',return_value=self.stops):
+            out=m.auto_recheck(self.p,'manual')
+        self.assertEqual(calls,['metadata','identity','capture'])
+        self.assertEqual(out['state'],'ready')
+        self.assertEqual(out['binding'],'manual-r2')
+        self.assertTrue(out['auto_rechecked'])
+        self.assertEqual(out['rechecked_from'],'manual')
+
 if __name__=='__main__':unittest.main()

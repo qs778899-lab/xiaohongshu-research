@@ -921,6 +921,74 @@ def validate_review(review,probe):
     nr.require({'/title','/body','/authors'}<=set(review.get('positions',[])),'MANUAL_REVIEW_POSITIONS_REQUIRED')
     nr.require(review.get('comments_read') is False and review.get('media_read') is False,'MANUAL_HEALTH_CHECK_SCOPE_ONLY')
 
+def _find_verified_note_snapshot(project,b,target_nid,target_url):
+    """Locate an already-captured normal body snapshot in project/bridge for a progressed note tab."""
+    db_path=Path(project).resolve()/'project.sqlite3'
+    bridge_root=(Path(project).resolve()/'bridge').resolve()
+    if not db_path.is_file():
+        return None
+    db=xp.Project(project)
+    try:
+        rows=db.db.execute("SELECT payload FROM tasks WHERE kind='native'").fetchall()
+    finally:
+        db.close()
+    target_args=proof_args(target_url)
+    for row in rows:
+        try:
+            payload=json.loads(row['payload'])
+        except (ValueError,TypeError):
+            continue
+        if payload.get('stage')!='body' or payload.get('target')!=target_nid:
+            continue
+        hashes=list((payload.get('bridge') or {}).get('hashes') or [])
+        for h in reversed(hashes):
+            cand=(bridge_root/'raw'/(str(h)+'.json')).resolve()
+            if not (cand.is_relative_to(bridge_root) and cand.is_file() and not cand.is_symlink()):
+                continue
+            try:
+                snap_data,_=nr.read_json(cand)
+                if note_id(snap_data.get('url',''))!=target_nid:
+                    continue
+                require_capture(snap_data,b,target_args)
+                return cand
+            except Exception:
+                continue
+    return None
+
+def _find_committed_body_review(project,target_nid):
+    """Return a genuinely committed body review summary from project.sqlite3 for target_nid."""
+    db_path=Path(project).resolve()/'project.sqlite3'
+    if not db_path.is_file():
+        return None
+    db=xp.Project(project)
+    try:
+        rows=db.db.execute(
+            "SELECT receipt FROM native_events ORDER BY rowid DESC"
+        ).fetchall()
+    finally:
+        db.close()
+    for row in rows:
+        try:
+            ev=json.loads(row['receipt'])
+        except (ValueError,TypeError):
+            continue
+        if ev.get('target')!=target_nid or ev.get('reviewed') is not True:
+            continue
+        if ev.get('action') not in {'read_body','read'} and ev.get('stage') not in {'body',None}:
+            continue
+        summary=str(ev.get('summary') or '').strip()
+        reviewer=ev.get('reviewer') or 'gemini'
+        if summary and reviewer in ALLOWED_READERS:
+            return {'reader':reviewer,'summary':summary}
+    return None
+
+def _next_recheck_binding_name(project,name):
+    m=re.match(r'^(.*)-r(\d+)$',name)
+    base,num=(m.group(1),int(m.group(2))+1) if m else (name,2)
+    while bridge.binding_path(project,f'{base}-r{num}').exists():
+        num+=1
+    return f'{base}-r{num}'
+
 def recheck(project,name):
     """One same-page read after a local validator fix; never navigate/retry access."""
     project=Path(project).resolve();b=bridge.load_binding(project,name)
@@ -953,15 +1021,19 @@ def recheck(project,name):
         wv=b.get('web_validation') if isinstance(b.get('web_validation'),dict) else {}
         snap_str=wv.get('snapshot')
         parent_excl=set(excluded_notes(check_pointer(attempt['parent'])))|set(b.get('manual_excluded_note_ids',[]))
-        nr.require(bool(last_nid) and last_nid not in parent_excl
-                   and wv.get('target')==last_nid
-                   and wv.get('uid')==b['account_uid']
-                   and wv.get('context_id')==b['context_id']
-                   and isinstance(snap_str,str) and bool(snap_str),
-                   'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
-        snap_path=Path(snap_str).resolve()
-        nr.require(snap_path.is_relative_to((project/'bridge').resolve()) and snap_path.is_file(),
-                   'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
+        snap_path=None
+        if (bool(last_nid) and last_nid not in parent_excl
+                and wv.get('target')==last_nid
+                and wv.get('uid')==b['account_uid']
+                and wv.get('context_id')==b['context_id']
+                and isinstance(snap_str,str) and bool(snap_str)):
+            cand=Path(snap_str).resolve()
+            if cand.is_relative_to((project/'bridge').resolve()) and cand.is_file():
+                snap_path=cand
+        elif (bool(last_nid) and last_nid not in parent_excl
+              and last_err_code in {None,'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'}):
+            snap_path=_find_verified_note_snapshot(project,b,last_nid,last_url)
+        nr.require(snap_path is not None,'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
         snap_data,_=nr.read_json(snap_path)
         nr.require(proof_args(snap_data.get('url',''))==proof_args(last_url),
                    'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
@@ -1067,6 +1139,45 @@ def web_exceptions(project,b,keys):
     nr.require(authority(expected)==authority(b),'MANUAL_PROBE_BINDING_CHANGED')
     return {k:v['sha256'] for k,v in grant['stops'].items()}
 
+def auto_recheck(project,name,new_name=None):
+    """Read-only recheck + re-attest for MANUAL_VALIDATOR_CHANGED on an already-reviewed normal note."""
+    project=Path(project).resolve()
+    res=recheck(project,name)
+    nr.require('probe' in res,'MANUAL_AUTO_RECHECK_NOTE_REQUIRED')
+    probe_path=Path(res['probe']).resolve()
+    probe,_attempt,capture=validated_probe(pointer(probe_path))
+    old=check_pointer(probe['prior_grant'])
+    old_probe=check_pointer(old['probe'])
+    old_capture=check_pointer(old_probe['capture'])
+    old_review=check_pointer(old['review'])
+    cap_nid=note_id(capture['url'])
+    prior=None
+    if (cap_nid and cap_nid==note_id(old_capture.get('url',''))
+            and capture.get('title')==old_capture.get('title')
+            and capture.get('body')==old_capture.get('body')):
+        prior={'reader':old_review.get('reader','gemini'),'summary':old_review.get('summary','')}
+    if not prior and cap_nid:
+        prior=_find_committed_body_review(project,cap_nid)
+    nr.require(bool(prior and prior.get('summary') and prior.get('reader') in ALLOWED_READERS),
+               'MANUAL_AUTO_RECHECK_PRIOR_REVIEW_REQUIRED')
+    review={
+        'reader':prior['reader'],
+        'reviewed':True,
+        'body_read':True,
+        'capture_sha256':probe['capture']['sha256'],
+        'summary':prior['summary'],
+        'positions':['/title','/body','/authors'],
+        'comments_read':False,
+        'media_read':False,
+    }
+    review_path=probe_path.parent/'auto-recheck-review.json'
+    evidence(review_path,review)
+    target_name=new_name or _next_recheck_binding_name(project,name)
+    out=attest(probe_path,review_path,target_name)
+    out['rechecked_from']=name
+    out['auto_rechecked']=True
+    return out
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     sub=p.add_subparsers(dest='command',required=True)
@@ -1086,6 +1197,7 @@ def main():
     s=sub.add_parser('resume-note');s.add_argument('--inspection',type=Path,required=True)
     s=sub.add_parser('attest');s.add_argument('--probe',type=Path,required=True);s.add_argument('--review',type=Path,required=True);s.add_argument('--binding',required=True)
     s=sub.add_parser('recheck');s.add_argument('--project',type=Path,required=True);s.add_argument('--binding',required=True)
+    s=sub.add_parser('auto-recheck');s.add_argument('--project',type=Path,required=True);s.add_argument('--binding',required=True);s.add_argument('--new-binding')
     a=p.parse_args()
     if a.command=='diagnose-active':result=diagnose_active(a.project,a.binding,a.authorization)
     elif a.command=='inspect':result=inspect(a.project,a.binding,a.metadata,a.user,a.parent_project)
@@ -1098,6 +1210,7 @@ def main():
     elif a.command=='resume-note':result=resume_note(a.inspection)
     elif a.command=='attest':result=attest(a.probe,a.review,a.binding)
     elif a.command=='recheck':result=recheck(a.project,a.binding)
+    elif a.command=='auto-recheck':result=auto_recheck(a.project,a.binding,a.new_binding)
     else:result=probe_note(a.inspection,a.url)
     print(json.dumps(result,ensure_ascii=False))
 
