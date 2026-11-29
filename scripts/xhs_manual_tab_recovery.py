@@ -478,6 +478,86 @@ def probe_search(inspection_file,task_id):
             raise
         finally:driver.close()
 
+def probe_fallback_search(inspection_file,task_id):
+    """One fallback search probe ONLY after a non-access empty/loading search on a verified tab."""
+    inspected,_=nr.read_json(inspection_file)
+    attempt=check_pointer(inspected['attempt']);loaded=check_pointer(inspected['capture'])
+    loaded_args=proof_args(loaded['url'])
+    nr.require(loaded_args['stage'] in {'home','body','author'},'MANUAL_HOME_OR_BODY_INSPECTION_REQUIRED')
+    require_capture(loaded,inspected['binding'],loaded_args)
+    b=inspected['binding'];root=Path(inspection_file).parent
+    nr.require(not (root/'search-probe.json').exists(),'MANUAL_SEARCH_ALREADY_SUCCEEDED')
+    nr.require(not (root/'fallback-search-attempt.json').exists(),'MANUAL_FALLBACK_SEARCH_ALREADY_ATTEMPTED')
+    # Determine prior non-access failure (either verified-search-failure.json or search-failure.json).
+    prior_failure_path=(root/'verified-search-failure.json' if (root/'verified-search-failure.json').exists()
+                        else root/'search-failure.json')
+    nr.require(prior_failure_path.exists(),'MANUAL_FALLBACK_SEARCH_NOT_APPLICABLE')
+    prior_failure_ref=pointer(prior_failure_path)
+    prior_failure=check_pointer(prior_failure_ref)
+    nr.require(prior_failure.get('error') in {'CONTENT_LOADING','MANUAL_SEARCH_CONTENT_REQUIRED'},
+               'MANUAL_FALLBACK_SEARCH_NON_ACCESS_FAILURE_REQUIRED')
+    prior_attempt_ref=pointer(root/'search-attempt.json')
+    prior_attempt=check_pointer(prior_attempt_ref)
+    nr.require(prior_attempt.get('task')!=task_id,'MANUAL_FALLBACK_DIFFERENT_SEARCH_TASK_REQUIRED')
+    has_verified=(root/'verified-search-continuation.json').exists()
+    verified_refs={}
+    if has_verified:
+        verified_refs={
+            'verified_search_continuation':pointer(root/'verified-search-continuation.json'),
+            'verified_search_metadata':pointer(root/'verified-search-metadata.json'),
+            'verified_search_identity':pointer(root/'verified-search-identity.json'),
+        }
+    db=xp.Project(b['project'])
+    try:task=db.task(task_id)
+    finally:db.close()
+    nr.require(task.get('kind')=='native' and task['payload'].get('stage')=='search','EXISTING_SEARCH_TASK_REQUIRED')
+    url=bridge.observed_url(b['project'],task);args=proof_args(url)
+    with nr.locked_stops(b['profile_guard_key'],b['account_uid']) as keys:
+        nr.require(nr.current_stops(keys)==attempt['stops'],'MANUAL_STOP_CHANGED')
+        cont_ref=evidence(root/'fallback-search-attempt.json',{
+            'kind':'fallback_non_empty_search_probe_v1','at':xp.legacy.now(),'task':task_id,'url':url,
+            'inspection':pointer(inspection_file),'prior_attempt':prior_attempt_ref,
+            'prior_failure':prior_failure_ref,'scope':'one_fallback_search_after_empty_or_loading_only'})
+        driver=bridge.Driver(b['runtime'])
+        try:
+            meta=driver.call('metadata',b,'detail');evidence(root/'fallback-search-before.json',meta)
+            bridge.safe_url(meta.get('url',''))
+            nr.require(meta.get('page')==b['tabs']['detail']['page'],'MANUAL_PAGE_CHANGED')
+            ident=driver.call('identity',b,'detail')
+            bridge.safe_url(ident.get('url',''))
+            nr.require(ident.get('uid')==b['account_uid'],'MANUAL_IDENTITY_CHANGED')
+            evidence(root/'fallback-search-navigation.json',driver.call('navigate',b,'detail',url=url))
+            time.sleep(1)
+            for index in range(RENDER_WAIT_POLLS):
+                meta=driver.call('metadata',b,'detail');evidence(root/f'fallback-search-metadata-{index}.json',meta)
+                nr.require(meta.get('page')==b['tabs']['detail']['page'],'MANUAL_PAGE_CHANGED')
+                nr.require(proof_args(meta['url'])==args,'MANUAL_QUERY_CHANGED')
+                try:
+                    captured=driver.call('capture',b,'detail',**args)
+                    evidence(root/f'fallback-search-capture-{index}.json',captured)
+                    require_capture(captured,b,args)
+                    break
+                except bridge.BridgeError as exc:
+                    if exc.code=='BACKGROUND_LAYOUT_UNSETTLED' and args.get('stage')=='search' and index==RENDER_WAIT_POLLS-1:
+                        captured=driver.call('capture',b,'detail',**args,allowUnsettledPage1=True)
+                        evidence(root/f'fallback-search-capture-{index}.json',captured)
+                        require_capture(captured,b,args)
+                        break
+                    if exc.code not in {'CONTENT_LOADING','BACKGROUND_LAYOUT_UNSETTLED'} or index==RENDER_WAIT_POLLS-1:raise
+                    time.sleep(1)
+            nr.require(nr.current_stops(keys)==attempt['stops'],'MANUAL_STOP_CHANGED')
+            b['tabs']['detail']['last_url']=captured['url'];b['tabs']['search']=b['tabs']['detail']
+            result=dict(inspected,binding=b,capture=pointer(root/f'fallback-search-capture-{index}.json'),
+                        initial_inspection=pointer(inspection_file),search_task=task_id,at=xp.legacy.now(),
+                        fallback_search_continuation=cont_ref,**verified_refs)
+            evidence(root/'search-probe.json',result)
+            return {'inspection':str(root/'search-probe.json'),'capture':result['capture'],'collection_permitted':False}
+        except Exception as exc:
+            evidence(root/'fallback-search-failure.json',{'at':xp.legacy.now(),'error':str(exc),'collection_permitted':False})
+            if getattr(exc,'code',None)=='ACCESS_STOP':nr.identity.stop_all(keys,nr.STOP_REASON)
+            raise
+        finally:driver.close()
+
 def pre_navigation_note_history(inspection_file):
     """Accept only a stopped metadata check, never a submitted navigation."""
     root=Path(inspection_file).parent
@@ -742,7 +822,7 @@ def validate_verified_search(inspected):
     initial,attempt,args,refs=verified_search_context(initial_ref['file'],check_pointer(record['user']),record['history'])
     nr.require(authority(inspected['binding'])==authority(initial['binding']),'MANUAL_AUTHORITY_CHANGED')
     for key,name in [('verified_search_metadata','verified-search-metadata.json'),
-                     ('verified_search_identity','verified-search-identity.json'),('capture','verified-search-capture.json')]:
+                     ('verified_search_identity','verified-search-identity.json')]:
         nr.require(inspected.get(key)==pointer(root/name),'MANUAL_VERIFIED_SEARCH_CHAIN_CHANGED')
     meta=check_pointer(inspected['verified_search_metadata']);ident=check_pointer(inspected['verified_search_identity'])
     nr.require(meta.get('page')==initial['binding']['tabs']['detail']['page'] and proof_args(meta['url'])==args,
@@ -750,7 +830,22 @@ def validate_verified_search(inspected):
     nr.require(ident.get('page')==initial['binding']['tabs']['detail']['page']
                and ident.get('uid')==initial['binding']['account_uid'] and proof_args(ident['url'])==args,
                'MANUAL_IDENTITY_CHANGED')
-    require_capture(check_pointer(inspected['capture']),initial['binding'],args)
+    if inspected.get('fallback_search_continuation'):
+        fb_ref=inspected['fallback_search_continuation']
+        nr.require(fb_ref==pointer(root/'fallback-search-attempt.json'),'MANUAL_FALLBACK_SEARCH_CHAIN_CHANGED')
+        fb=check_pointer(fb_ref)
+        nr.require(fb.get('kind')=='fallback_non_empty_search_probe_v1'
+                   and fb.get('inspection')==initial_ref
+                   and fb.get('prior_failure')==pointer(root/'verified-search-failure.json'),
+                   'MANUAL_FALLBACK_SEARCH_CHAIN_CHANGED')
+        pf=check_pointer(fb['prior_failure'])
+        nr.require(pf.get('error') in {'CONTENT_LOADING','MANUAL_SEARCH_CONTENT_REQUIRED'},
+                   'MANUAL_FALLBACK_SEARCH_CHAIN_CHANGED')
+        fb_args=proof_args(fb['url'])
+        require_capture(check_pointer(inspected['capture']),initial['binding'],fb_args)
+    else:
+        nr.require(inspected.get('capture')==pointer(root/'verified-search-capture.json'),'MANUAL_VERIFIED_SEARCH_CHAIN_CHANGED')
+        require_capture(check_pointer(inspected['capture']),initial['binding'],args)
 
 def finish_note(inspection_file):
     """Validate saved normal content after a local URL or content-shape rejection."""
@@ -1191,6 +1286,7 @@ def main():
     s=sub.add_parser('finish-inspection');s.add_argument('--attempt',type=Path,required=True);s.add_argument('--verify-focus',action='store_true');s.add_argument('--layout-observation',type=Path)
     s=sub.add_parser('probe-note');s.add_argument('--inspection',type=Path,required=True);s.add_argument('--url',required=True)
     s=sub.add_parser('probe-search');s.add_argument('--inspection',type=Path,required=True);s.add_argument('--task',required=True)
+    s=sub.add_parser('probe-fallback-search');s.add_argument('--inspection',type=Path,required=True);s.add_argument('--task',required=True)
     s=sub.add_parser('finish-search');s.add_argument('--inspection',type=Path,required=True);s.add_argument('--layout-observation',type=Path)
     s=sub.add_parser('resume-verified-search');s.add_argument('--inspection',type=Path,required=True);s.add_argument('--user',type=Path,required=True)
     s=sub.add_parser('finish-note');s.add_argument('--inspection',type=Path,required=True)
@@ -1204,6 +1300,7 @@ def main():
     elif a.command=='inspect-active':result=inspect_active(a.project,a.binding,a.user,a.parent_project)
     elif a.command=='finish-inspection':result=finish_inspection(a.attempt,a.verify_focus,a.layout_observation)
     elif a.command=='probe-search':result=probe_search(a.inspection,a.task)
+    elif a.command=='probe-fallback-search':result=probe_fallback_search(a.inspection,a.task)
     elif a.command=='finish-search':result=finish_search(a.inspection,a.layout_observation)
     elif a.command=='resume-verified-search':result=resume_verified_search(a.inspection,a.user)
     elif a.command=='finish-note':result=finish_note(a.inspection)

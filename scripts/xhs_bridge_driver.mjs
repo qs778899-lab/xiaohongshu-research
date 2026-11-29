@@ -443,6 +443,28 @@ export function inspectDom(opts) {
     if (!reason) return null;
     return {reason, headerText: text(header).slice(0, 200), container};
   };
+  const detectEmptySearch = () => {
+    if (opts.stage !== 'search' || isAiSearch || isUserSearch) return null;
+    const loadingVis = [...document.querySelectorAll('.loading,.loading-container,[aria-busy="true"]')].some(visible);
+    if (loadingVis) return null;
+    const container = document.querySelector?.('.search-layout__main,.search-layout,.feeds-page,.main-content,main');
+    if (!container || !visible(container)) return null;
+    const noteLinkRe = /^https:\/\/www\.xiaohongshu\.com\/(?:explore|search_result)\/[a-f0-9]{24}/;
+    if ([...container.querySelectorAll('a[href]')].some(e => visible(e) && noteLinkRe.test(e.href || ''))) return null;
+    const emptyNodes = [...container.querySelectorAll('.empty-container,.search-empty,.no-result,.empty-text,.empty-state,.empty,p,div,span')]
+      .filter(visible)
+      .map(e => text(e))
+      .filter(s => s && s.length <= 120);
+    let reason = '';
+    for (const s of emptyNodes) {
+      if (/暂时没有找到相关内容|没有找到相关内容|没有找到相关笔记|未找到相关内容|暂无相关内容|换个词试试/.test(s)) {
+        reason = 'no_search_results';
+        break;
+      }
+    }
+    if (!reason) return null;
+    return {reason, container};
+  };
   if(opts.backgroundText===true && ['body','roots','replies','search','author'].includes(opts.stage)) {
     // Page Visibility and CSS/layout readiness are different facts. Background
     // text may be read offscreen, but hidden/zero-sized content is not ready.
@@ -463,8 +485,11 @@ export function inspectDom(opts) {
     };
     const listingScope=opts.stage==='search' || opts.stage==='author';
     const emptyAuthor=opts.stage==='author' && !opts.guardOnly ? detectEmptyAuthorProfile() : null;
+    const emptySearch=opts.stage==='search' && !opts.guardOnly && !selectResults() ? detectEmptySearch() : null;
     if (emptyAuthor && viewportReady && laidOut(emptyAuthor.container, true)) {
       opts._emptyAuthor = emptyAuthor;
+    } else if (emptySearch && viewportReady && laidOut(emptySearch.container, true)) {
+      opts._emptySearch = emptySearch;
     } else if ((isAiSearch || isUserSearch) && !opts.guardOnly) {
       const altRoot = selectResults()?.scope || document.querySelector?.('.user-list-box,.user-list,[class*="search-ai"],[class*="ai-search"],.search-layout__main,.search-layout,main,#app');
       if (!viewportReady || !laidOut(altRoot, true)) return {error:'CONTENT_LOADING'};
@@ -525,6 +550,18 @@ export function inspectDom(opts) {
       sortControls:[], endSignals:[emptyAuthor.reason], explicitEnd:true,
       emptyProfile:true, emptyProfileReason:emptyAuthor.reason, profileHeaderText:emptyAuthor.headerText,
       ...(profile ? {profile} : {}),
+      visible:!document.hidden,
+    };
+  }
+  const emptySearch = opts._emptySearch || (opts.stage==='search' && !selectResults() ? detectEmptySearch() : null);
+  if (emptySearch) {
+    const sc = document.scrollingElement;
+    return {
+      url:location.href, uid, stage:opts.stage, title:'', body:'', cards:[], media:[], selected:[], authors:[],
+      position:{scrollTop:sc?.scrollTop || 0, scrollHeight:sc?.scrollHeight || 0, viewportHeight:sc?.clientHeight || 0,
+        firstNoteId:null, lastNoteId:null, uniqueNoteCount:0, loading:false},
+      sortControls:[], endSignals:[emptySearch.reason], explicitEnd:true,
+      emptySearch:true, emptySearchReason:emptySearch.reason,
       visible:!document.hidden,
     };
   }
