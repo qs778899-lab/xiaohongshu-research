@@ -1031,4 +1031,48 @@ class ManualTabTests(unittest.TestCase):
             attested=m.attest(probed['probe'],rev,'manual-author-rechecked')
             self.assertEqual(attested['state'],'ready')
 
+    def test_recheck_supports_search_page_after_local_layout_error_and_rejects_access_stop(self):
+        _,b=self.create_grant_fixture()
+        search_url='https://www.xiaohongshu.com/search_result/?keyword=example&type=51'
+        b['tabs']['detail']['last_url']=search_url
+        b['tabs']['search']['last_url']=search_url
+        # ACCESS_STOP must never be allowed into search-page recheck.
+        b['last_error']={'code':'ACCESS_STOP','at':'2026-11-29T04:00:00+00:00'}
+        bridge.save_binding(self.p,'manual',b)
+        with self.assertRaisesRegex(bridge.BridgeError,'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED'):
+            m.recheck(self.p,'manual')
+        # Local BACKGROUND_LAYOUT_UNSETTLED on a normal search page rechecks read-only, then requires probe-note + review + attest.
+        b['last_error']={'code':'BACKGROUND_LAYOUT_UNSETTLED','at':'2026-11-29T04:00:00+00:00'}
+        bridge.save_binding(self.p,'manual',b)
+        note_url='https://www.xiaohongshu.com/explore/'+'7'*24
+        author_url='https://www.xiaohongshu.com/user/profile/'+'5'*24
+        class Driver:
+            url=search_url
+            def __init__(self,*args):pass
+            def close(self):pass
+            def call(self,action,*args,**kw):
+                if action in {'metadata','identity'}:return {'page':'A'*32,'url':self.url,'uid':b['account_uid']}
+                if action=='navigate':Driver.url=kw['url'];return {'url':Driver.url,'navigationSubmitted':True}
+                if action=='capture':
+                    if kw['stage']=='search':
+                        if kw.get('allowUnsettledPage1') is True:
+                            return {'stage':'search','url':search_url,'uid':b['account_uid'],'cards':[{'url':note_url,'text':'c'}]}
+                        raise bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED')
+                    return {'stage':'body','url':self.url,'uid':b['account_uid'],'title':'Normal note',
+                            'body':'Verified body after search recheck','authors':[{'name':'Author','url':author_url}]}
+                raise AssertionError(action)
+        @contextlib.contextmanager
+        def lock(*args):yield ['k']
+        with patch.object(bridge,'Driver',Driver),patch.object(m.nr,'locked_stops',lock),\
+             patch.object(m.nr,'current_stops',return_value=self.stops),patch.object(m.time,'sleep'):
+            checked=m.recheck(self.p,'manual')
+            self.assertFalse(checked['collection_permitted'])
+            probed=m.probe_note(checked['inspection'],note_url)
+            self.assertFalse(probed['collection_permitted'])
+            rev=self.put('search-recheck-rev.json',{'reader':'gemini','reviewed':True,'body_read':True,
+                'capture_sha256':probed['capture']['sha256'],'summary':'Verified body after search recheck',
+                'positions':['/title','/body','/authors'],'comments_read':False,'media_read':False})
+            attested=m.attest(probed['probe'],rev,'manual-search-rechecked')
+            self.assertEqual(attested['state'],'ready')
+
 if __name__=='__main__':unittest.main()

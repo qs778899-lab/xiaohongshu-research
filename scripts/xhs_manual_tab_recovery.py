@@ -938,10 +938,15 @@ def recheck(project,name):
     last_err_code=(b.get('last_error') or {}).get('code') if isinstance(b.get('last_error'),dict) else None
     prior_web_val=None
     is_author_recheck=False
-    if proof_args(last_url)==proof_args(capture['url']):
+    is_search_recheck=False
+    last_args=proof_args(last_url)
+    if last_args==proof_args(capture['url']):
         target_url=capture['url']
     elif profile_id(last_url) and last_err_code in {None,'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'}:
         is_author_recheck=True
+        target_url=last_url
+    elif last_args.get('stage')=='search' and last_err_code in {None,'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'}:
+        is_search_recheck=True
         target_url=last_url
     else:
         last_nid=note_id(last_url)
@@ -969,9 +974,12 @@ def recheck(project,name):
     with nr.locked_stops(b['profile_guard_key'],b['account_uid']) as keys:
         nr.require(nr.current_stops(keys)==old['stops']==attempt['stops'],'MANUAL_STOP_CHANGED')
         nr.require(not (root/'attempt.json').exists(),'MANUAL_RECHECK_ALREADY_ATTEMPTED')
+        recheck_scope=('same_normal_author_read_only_no_navigation' if is_author_recheck else
+                       'same_normal_search_read_only_no_navigation' if is_search_recheck else
+                       'same_normal_note_read_only_no_navigation')
         evidence(root/'attempt.json',{'at':xp.legacy.now(),'prior_grant':old_ref,
                  'code_fingerprint':code_fingerprint(),
-                 'scope':'same_normal_author_read_only_no_navigation' if is_author_recheck else 'same_normal_note_read_only_no_navigation',
+                 'scope':recheck_scope,
                  **({'prior_web_validation':prior_web_val} if prior_web_val else {})})
         driver=bridge.Driver(b['runtime'])
         try:
@@ -985,6 +993,17 @@ def recheck(project,name):
                     actual=driver.call('capture',b,'detail',allowUnsettledAuthorPage1=True,**args)
                 require_capture(actual,b,args)
                 ref=evidence(root/'actual-author.json',actual)
+                nr.require(nr.current_stops(keys)==old['stops'],'MANUAL_STOP_CHANGED')
+                prev_insp=check_pointer(previous['inspection'])
+                insp_result={'kind':KIND,'at':xp.legacy.now(),'attempt':prev_insp['attempt'],'binding':b,
+                             'capture':ref,'collection_permitted':False,'original_binding_unchanged':True,
+                             'prior_grant':old_ref,'stops_unchanged':True}
+                evidence(root/'inspection.json',insp_result)
+                return {'inspection':str(root/'inspection.json'),'capture':ref,'collection_permitted':False}
+            if is_search_recheck:
+                actual=_capture_loaded_page(driver,b,args)
+                require_capture(actual,b,args)
+                ref=evidence(root/'actual-search.json',actual)
                 nr.require(nr.current_stops(keys)==old['stops'],'MANUAL_STOP_CHANGED')
                 prev_insp=check_pointer(previous['inspection'])
                 insp_result={'kind':KIND,'at':xp.legacy.now(),'attempt':prev_insp['attempt'],'binding':b,
