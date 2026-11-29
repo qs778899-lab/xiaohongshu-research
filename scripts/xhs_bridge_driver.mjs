@@ -1335,8 +1335,11 @@ export function advanceDom(opts) {
   if(!anchorRestored && Number.isFinite(opts.resumeTop) && opts.resumeTop>=0)
     scroller.scrollTo({top:opts.resumeTop,behavior:'instant'});
   else if(!anchorRestored)scroller.scrollBy({top:Math.max(500,scroller.clientHeight*.8),behavior:'instant'});
-  if(opts.stage==='search' && opts.allowUnsettledPage1===true && !anchorRestored && scroller.scrollTop===before) {
-    const targets=[typeof window!=='undefined'?window:null,document,document.scrollingElement,document.body,
+  if(opts.stage==='search' && opts.allowUnsettledPage1===true && !anchorRestored) {
+    const maxTop=Math.max(0,(scroller.scrollHeight||0)-(scroller.clientHeight||0));
+    if(maxTop>scroller.scrollTop && typeof scroller.scrollTo==='function')
+      scroller.scrollTo({top:maxTop,behavior:'instant'});
+    const targets=[typeof window!=='undefined'?window:null,document,document.scrollingElement,document.body,scroller,
       ...document.querySelectorAll('.search-layout,.search-layout__main,.feeds-page,.feeds-container')];
     for(const t of targets) {
       if(t && typeof t.dispatchEvent==='function' && typeof Event==='function') {
