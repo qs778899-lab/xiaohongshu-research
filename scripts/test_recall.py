@@ -62,6 +62,49 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(recall.matches('示例*甲', terms), [])
         self.assertEqual(len(recall.matches('示例甲', terms)), 1)
 
+    def test_rendered_body_uses_unique_observed_author_and_display_date(self):
+        uid = 'c' * 24
+        self.source({'url': URL, 'stage': 'body', 'uid': 'd' * 24,
+                     'title': 'AB', 'body': 'example body', 'publishDate': 'edited 02-03',
+                     'authors': [{'url': '/user/profile/' + uid, 'name': ''},
+                                 {'url': 'https://www.xiaohongshu.com/user/profile/' + uid + '?x=1', 'name': 'synthetic author'}]})
+        row = recall.recall(self.cfg)['items'][0]
+        self.assertEqual(row['author_id'], uid)
+        self.assertEqual(row['author_label'], 'synthetic author')
+        self.assertEqual(row['published'], 'edited 02-03')
+        self.assertEqual(row['author_identity_basis'], 'observed_public_author')
+
+    def test_conflicting_rendered_author_links_remain_unresolved(self):
+        self.source({'url': URL, 'title': 'AB', 'body': 'example',
+                     'authors': [{'url': '/user/profile/' + 'b' * 24},
+                                 {'url': '/user/profile/' + 'c' * 24}]})
+        row = recall.recall(self.cfg)['items'][0]
+        self.assertIsNone(row['author_id'])
+        self.assertEqual(row['author_identity_basis'], 'conflicting_observed_ids')
+
+    def test_collector_uid_is_not_used_when_author_is_missing(self):
+        self.source({'url': URL, 'title': 'AB', 'body': '', 'uid': 'b' * 24, 'authors': []})
+        self.assertIsNone(recall.recall(self.cfg)['items'][0]['author_id'])
+
+    def test_untrusted_author_origins_do_not_establish_identity(self):
+        for href in ['https://example.invalid/user/profile/' + 'b' * 24,
+                     '//example.invalid/user/profile/' + 'b' * 24,
+                     'https://www.xiaohongshu.com.example.invalid/user/profile/' + 'b' * 24]:
+            self.assertIsNone(recall.rendered_note_author({'authors': [{'url': href}]})[0])
+
+    def test_conflicting_direct_author_is_not_replaced_with_first_link(self):
+        self.source({'url': URL, 'body': 'AB', 'authorId': 'b' * 24,
+                     'authors': [{'url': '/user/profile/' + 'c' * 24}]})
+        self.assertIsNone(recall.recall(self.cfg)['items'][0]['author_id'])
+
+    def test_search_page_title_is_not_a_full_note(self):
+        self.source({'url': 'https://www.xiaohongshu.com/search_result?keyword=AB',
+                     'stage': 'search', 'title': 'AB', 'body': '',
+                     'cards': [{'url': URL, 'title': 'AB card'}]})
+        result = recall.recall(self.cfg)
+        self.assertEqual(result['total_matches'], 1)
+        self.assertEqual(result['items'][0]['kind'], 'card')
+
     def test_more_than_fifty_and_no_database_writes(self):
         self.browser([self.row(str(i)) for i in range(121)])
         before = self.state(); after = None; seen = []

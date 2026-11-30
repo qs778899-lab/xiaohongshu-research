@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import unicodedata
+from urllib.parse import urlparse
 
 from xhs_paths import external_path
 from xhs_research_desk import note_id
@@ -109,6 +110,33 @@ def author_id(row):
     return uid or (match[1] if match else None)
 
 
+def rendered_note_author(row):
+    """Use observed public author links; the collector uid is never an author."""
+    ids = set()
+    direct = author_id(row)
+    if direct:
+        ids.add(direct)
+    names = defaultdict(set)
+    for author in row.get('authors') or []:
+        if not isinstance(author, dict) or not isinstance(author.get('url'), str):
+            continue
+        parsed = urlparse(author['url'])
+        if parsed.scheme or parsed.netloc:
+            if parsed.scheme != 'https' or parsed.netloc != 'www.xiaohongshu.com':
+                continue
+        match = re.fullmatch(r'/user/profile/([a-f0-9]{24})/?', parsed.path)
+        if match:
+            uid = match[1]
+            ids.add(uid)
+            if isinstance(author.get('name'), str) and author['name'].strip():
+                names[uid].add(author['name'])
+    if len(ids) != 1:
+        return None, None, 'conflicting_observed_ids' if ids else 'not_observed'
+    uid = next(iter(ids))
+    labels = names[uid]
+    return uid, next(iter(labels)) if len(labels) == 1 else None, 'observed_public_author'
+
+
 def text_fields(row, fields):
     return '\n'.join(row[k] for k in fields if isinstance(row.get(k), str) and row[k])
 
@@ -130,13 +158,18 @@ def extract(record, ref):
         if not text:
             return
         user = row.get('user_info') or row.get('user') or {}
+        uid, label = author_id(row), row.get('author') or user.get('nickname')
+        author_basis = None
+        if kind == 'note' and loc == 'body':
+            uid, observed_label, author_basis = rendered_note_author(row)
+            label = observed_label or label
         rows.append({'kind': kind, 'note_id': note, 'comment_id': cid,
                      'parent_comment_id': parent, 'reply_to_comment_id': reply,
                      'reply_to_identity': reply_basis or row.get('replyToIdentity'),
-                     'reply_to_label': row.get('reply_to'), 'author_id': author_id(row),
-                     'author_label': row.get('author') or user.get('nickname'),
+                     'reply_to_label': row.get('reply_to'), 'author_id': uid,
+                     'author_label': label, 'author_identity_basis': author_basis,
                      'ai_agent': user.get('ai_agent', row.get('ai_agent')),
-                     'published': row.get('published_at') or row.get('publishedAt') or row.get('create_time') or row.get('time'),
+                     'published': row.get('published_at') or row.get('publishedAt') or row.get('create_time') or row.get('time') or row.get('publishDate'),
                      'url': link, 'text': text, 'source': dict(ref, locator=loc)})
 
     def comments(items, api=False, prefix='results', parent=None, nested=False):
@@ -170,7 +203,7 @@ def extract(record, ref):
                 text_fields(row, ('title', 'display_title', 'desc')), note=current, link=url if op == 'note' else None)
     elif any(k in record for k in ('body', 'cards', 'results', 'media', 'deepCoverage')):
         # Top-level uid is the collector account; only explicit author fields count.
-        if record.get('body') or record.get('title'):
+        if nid and (record.get('body') or record.get('title')):
             add(record, 'note', 'body', text_fields(record, ('title', 'body')))
         comments(record.get('results') or [])
         for i, card in enumerate(record.get('cards') or []):
