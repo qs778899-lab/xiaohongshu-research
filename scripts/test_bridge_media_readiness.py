@@ -34,6 +34,9 @@ class FakeMediaDriver:
 class MediaReadinessTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name)
+        guards=self.root/'guards';guards.mkdir(mode=0o700)
+        guard_patch=patch.object(bridge.legacy,'account_root',return_value=guards)
+        guard_patch.start();self.addCleanup(guard_patch.stop)
         self.p=xp.Project(self.root/'project',create=True)
         source=self.root/'source.json';source.write_text(json.dumps({'url':URL}))
         manifest=self.root/'manifest.json';manifest.write_text(json.dumps({'units':[{'stage':'images','target':NOTE,'next':'read','sources':[str(source)]}]}))
@@ -43,6 +46,7 @@ class MediaReadinessTests(unittest.TestCase):
              'url':URL,'observed_at':'2026-11-05T09:00:00+00:00'}
         self.p.db.execute('INSERT INTO media_inventory VALUES(?,?,?,?,?)',(NOTE,'body:1','image',rounds.packed(old),'captured_unreviewed'));self.p.db.commit()
         self.binding={'binding_name':'test','runtime':{},'account_uid':'b'*24,'context_id':'context','tabs':{'detail':{'page':'p1','owned':True}},'state':'ready'}
+        self.binding['profile_guard_key']='c'*64
     def tearDown(self):self.p.close();self.tmp.cleanup()
     def capture_with(self,driver,positions):
         with patch.object(bridge,'load_binding',return_value=self.binding),patch.object(bridge,'lease',return_value=nullcontext([])), \

@@ -540,7 +540,7 @@ def main():
                     review_limit=args.review_limit, search_pages=args.search_pages,
                     round_id=args.round_id,
                     home_restore_authorization=args.home_restore_authorization,
-                    emit=lambda value: print(json.dumps(value, ensure_ascii=False), flush=True) if value.get('event')=='unit' else None)
+                    emit=lambda value: print(json.dumps(value, ensure_ascii=False), flush=True) if value.get('event') in {'unit','waiting'} else None)
         if args.checkpoint_file:
             args.checkpoint_file.parent.mkdir(parents=True,exist_ok=True)
             with args.checkpoint_file.open('x',encoding='utf-8') as output:

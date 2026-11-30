@@ -61,7 +61,7 @@ class CommentMetricTests(unittest.TestCase):
             def close(self):pass
         def collect(db,b,d,t):
             return bridge.store_capture(db,t,{'url':fixture.URL,'results':[{'commentId':cid,'text':'text','parentCommentId':''} for cid in ids+['f'*24]],'deepCoverage':{'rootPaginationState':'complete','threads':[],'observedRootIds':ids}})
-        binding=dict(self.f.binding,runtime={})
+        binding=dict(self.f.binding,runtime={},profile_guard_key='c'*64)
         with patch.object(bridge,'load_binding',return_value=binding),patch.object(bridge,'Driver',Driver),patch.object(bridge,'lease',return_value=nullcontext([])),patch.object(bridge,'save_binding'),patch.object(bridge,'collect_one',side_effect=collect):
             result=bridge.work(self.p.path,'test',units=1,max_seconds=30,task_ids=[self.replies])
         metrics=[json.loads(r[0]) for r in self.p.db.execute('SELECT body FROM execution_metrics ORDER BY id')]

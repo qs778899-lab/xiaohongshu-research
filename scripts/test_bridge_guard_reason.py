@@ -37,7 +37,11 @@ class GuardReasonTests(unittest.TestCase):
             'sources': [str(source)], 'next': 'Read the actual result page'}]}))
         self.tid = native.import_manifest(self.p, manifest)['task_ids'][0]
         self.binding = {'binding_name': 'test', 'runtime': {}, 'state': 'ready',
+                        'profile_guard_key': 'a'*64, 'account_uid': '1'*24,
                         'last_error': {'code': 'OBSERVED_SOURCE_URL_REQUIRED', 'at': 'earlier'}}
+        guards=self.root/'guards';guards.mkdir(mode=0o700)
+        self.guard_patch=patch.object(bridge.legacy,'account_root',return_value=guards)
+        self.guard_patch.start();self.addCleanup(self.guard_patch.stop)
         self.driver = Driver()
         self.stop = self.root / 'STOP'
         self.stop.write_bytes(b'{"reason":"synthetic account verification"}\n')

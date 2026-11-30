@@ -17,6 +17,7 @@ references/bridge.md
 references/comment-media.md
 references/comment-structure-diagnostic.md
 references/continuous-run.md
+references/concurrent-conversations.md
 references/current-page-recovery.md
 references/current-search-recovery.md
 references/local-recall.md
@@ -91,6 +92,7 @@ scripts/test_browser_inline_review.py
 scripts/test_browser_legacy_terminal.py
 scripts/test_browser_target.mjs
 scripts/test_browser_target.py
+scripts/test_browser_concurrency.py
 scripts/test_caption_review.py
 scripts/test_comment_media_guard.py
 scripts/test_comment_structure_diagnostic.py
@@ -168,6 +170,7 @@ scripts/xhs_browser.py
 scripts/xhs_comment_structure_diagnostic.py
 scripts/xhs_connector_health.mjs
 scripts/xhs_context.py
+scripts/xhs_concurrency.py
 scripts/xhs_current_page_recovery.py
 scripts/xhs_current_search_recovery.py
 scripts/xhs_expired_link_return.py

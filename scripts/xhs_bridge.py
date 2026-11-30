@@ -169,6 +169,9 @@ class Driver:
             raise BridgeError('COMMAND_OUTCOME_UNKNOWN') from None
 
     def call(self, action, binding=None, role=None, **fields):
+        if binding and binding.get('project') and role:
+            from xhs_concurrency import claim_targets
+            claim_targets(binding['project'], binding)
         cfg = {'action': action, 'packageRoot': self.runtime['package_root'], **fields}
         if binding:
             cfg.update(contextId=binding['context_id'], session=binding['session'], uid=binding['account_uid'])
@@ -304,6 +307,8 @@ def lease(project, b):
             from xhs_fork_role_recovery import effective_roles
             pointer=b['fork_home_verification'];home,_=read_json(pointer['file'],pointer['sha256'])
             effective_roles(project,b,home)
+        from xhs_concurrency import claim_targets
+        claim_targets(project, b)
         yield keys
 
 
@@ -2145,6 +2150,8 @@ def observed_comment_ids(project,note):
 
 def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=None,review_limit=20,search_pages=5,round_id=None,home_restore_authorization=None,**unused):
     from xhs_batch import batch_lock,select_ready,routing_group
+    from xhs_concurrency import browser_turn
+    from xhs_queue import QueueCheckpoint
     import xhs_rounds as rounds
     wall_started=time.monotonic()
     if not 1<=units<=100 or not 1<=max_seconds<=3600 or interval<3:raise BridgeError('INVALID_BUDGET')
@@ -2204,12 +2211,13 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                 task=select_ready(rows,state,selection_ids);unit_start=time.monotonic();calls_before=getattr(driver,'metrics',{}).get('calls',0)
                 comment_ids_before=observed_comment_ids(db,task['payload']['target']) if task['payload']['stage'] in {'roots','replies'} else set()
                 try:
-                    if task['payload']['stage'] in {'images','video'}:
-                        from xhs_bridge_media import collect_inventory
-                        r=collect_inventory(db,name,task,driver)
-                        b=load_binding(project,name)
-                    else:
-                        with lease(project,b) as keys:
+                    with browser_turn(project,b,lambda:lease(project,b),started+max_seconds,pause,emit=emit,
+                                      check=lambda:assert_web_project_access(project,b['account_uid'])) as keys:
+                        if task['payload']['stage'] in {'images','video'}:
+                            from xhs_bridge_media import collect_inventory
+                            r=collect_inventory(db,name,task,driver)
+                            b=load_binding(project,name)
+                        else:
                             try:
                                 if background_visibility_candidate(task,b):
                                     r=collect_background_visibility_probe(db,b,driver,task,'Explicit background text mode; verify the saved visibility hold once')
@@ -2217,6 +2225,8 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                                 else:r=collect_one(db,b,driver,task)
                             except Exception as exc:save_failure(project,name,b,exc,keys);raise
                             b['state']='ready';b['last_success']={'task':task['id'],'at':legacy.now()};save_binding(project,name,b)
+                except QueueCheckpoint as exc:
+                    result.update(event='paused' if exc.reason=='requested' else 'checkpoint',reason=exc.reason);break
                 except legacy.CollectionBusy:
                     time.sleep(min(interval,5));continue
                 except legacy.ResearchError as exc:
