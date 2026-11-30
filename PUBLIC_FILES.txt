@@ -209,3 +209,7 @@ scripts/xhs_search_ab.py
 scripts/xhs_source404_recovery.py
 scripts/xhs_continue_background.py
 scripts/test_continue_background.py
+scripts/test_profile_header.mjs
+scripts/test_profile_header.py
+scripts/xhs_profile_header.mjs
+scripts/xhs_profile_header.py

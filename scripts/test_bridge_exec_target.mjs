@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import {pathToFileURL} from 'node:url';
 import {executeBoundDom,captureBoundScreenshot,publicUrl,requirePinnedProfile,
-  inspectDom,selectResults,scrollDiagnoseDom,scrollDiagnosticGuardArgs,requireScrollDiagnosticTarget,commentMediaStateDom,commentStructureDom,carouselDom,advanceDom} from './xhs_bridge_driver.mjs';
+  buildProfileHeaderExpression,inspectDom,selectResults,scrollDiagnoseDom,scrollDiagnosticGuardArgs,requireScrollDiagnosticTarget,commentMediaStateDom,commentStructureDom,carouselDom,advanceDom} from './xhs_bridge_driver.mjs';
 
 import {connectorStatus} from './xhs_connector_health.mjs';
 
@@ -67,7 +67,7 @@ const invoke=async(action,options={})=>{
     'browser/bridge.js':{BrowserBridge:class{async connect(){return fakePage;}async close(){pageCalls.push(['close-reference']);}}}
   };
   const context={fs:{readFileSync:()=>JSON.stringify({name:'@jackwener/opencli',version:'2.0.2'})},path,pathToFileURL,URL,
-    publicUrl,requirePinnedProfile,executeBoundDom,captureBoundScreenshot,domSource,inspectDom,commentMediaStateDom,commentStructureDom,connectorStatus,
+    publicUrl,requirePinnedProfile,executeBoundDom,captureBoundScreenshot,domSource,buildProfileHeaderExpression,inspectDom,commentMediaStateDom,commentStructureDom,connectorStatus,
     scrollDiagnoseDom,scrollDiagnosticGuardArgs,requireScrollDiagnosticTarget,carouselDom,advanceDom,buildDeepExtractor:()=>'(synthetic bounded deep expression)',
     fixtureAdapter:{buildCommentsExtractJs:()=>{}},fixtureLoad:async name=>{assert.ok(name in modules,name);return modules[name];}};
   vm.createContext(context);vm.runInContext(mainCode+';globalThis.run=main;',context);
@@ -141,5 +141,16 @@ for(const guardError of ['ACCOUNT_MISMATCH','ACCESS_STOP','TARGET_MISMATCH']) {
 }
 for(const [cfg,error] of [[{stage:'search',expectedPath:'/search_result',query:' '},'QUERY_TARGET_REQUIRED'],[{stage:'body',expectedPath:'/explore/'+note},'QUERY_TARGET_REQUIRED'],[{stage:'author',expectedPath:'/user/profile/'+ 'c'.repeat(24)+'/note'},'AUTHOR_TARGET_REQUIRED']]) {
  const v=await invoke('scroll_diagnose',{cfg});assert.equal(v.error.message,error);assert.equal(v.calls.length,1);checks++;
+}
+for(const options of [{},{wrongAt:2},{missingAt:2},{errorAt:1,guardError:'ACCESS_STOP'}]) {
+ const v=await invoke('profile_header',{...options,cfg:{profileId:'c'.repeat(24),expectedPath:'/user/profile/'+ 'c'.repeat(24),backgroundText:true}});
+ if(options.errorAt) {assert.equal(v.error.message,'ACCESS_STOP');assert.equal(v.calls.length,1);}
+ else if(options.wrongAt || options.missingAt) {assert.match(v.error.message,/EXEC_TARGET_/);assert.equal(v.result,undefined);}
+ else {assert.equal(v.error,undefined);assert.equal(v.calls.length,2);assert.match(v.calls[1].params.code,/public_profile_header/);}
+ assert.deepEqual(v.pageCalls,[['bind',target],['close-reference']]);checks++;
+}
+{
+ const v=await invoke('profile_header',{cfg:{profileId:'c'.repeat(24),expectedPath:'/explore/'+note}});
+ assert.equal(v.error.message,'PROFILE_TARGET_REQUIRED');assert.equal(v.calls.length,1);checks++;
 }
 console.log(`PASS: bound DOM exec checks, including author diagnostics: ${checks}`);

@@ -4,6 +4,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {connectorStatus, startConnector} from './xhs_connector_health.mjs';
 import {buildDeepExtractor} from './deep_comments.mjs';
+import {profileHeaderDom} from './xhs_profile_header.mjs';
 
 export function requireScrollDiagnosticTarget(cfg) {
   if (cfg.stage === 'search' && typeof cfg.query === 'string' && cfg.query.trim() &&
@@ -345,6 +346,19 @@ function domSource(fn) {
 }
 
 // Serialized only into a pre-validated public XHS tab. Check again to close navigation races.
+// The header has its own rendered-component readiness checks. This action
+// neither reads the note grid nor changes an author-history completion state.
+export function buildProfileHeaderExpression(cfg) {
+  if(!/^[a-f0-9]{24}$/.test(cfg.profileId || '') ||
+      (cfg.expectedPath || '').replace(/\/$/,'')!=='/user/profile/'+cfg.profileId)
+    throw new Error('PROFILE_TARGET_REQUIRED');
+  const opts={uid:cfg.uid,guardOnly:true,stage:'public_profile_header',expectedPath:cfg.expectedPath};
+  return `(()=>{const c=(${domSource(inspectDom)})(${JSON.stringify(opts)});if(c.error)return c;
+    if(${cfg.backgroundText!==true} && c.visible!==true)return {error:'TARGET_NOT_VISIBLE'};
+    const h=(${profileHeaderDom.toString()})(${JSON.stringify({profileId:cfg.profileId})});
+    return h.error?h:{...h,uid:c.uid};})()`;
+}
+
 export function inspectDom(opts) {
   const u = new URL(location.href);
   if (u.origin==='https://www.xiaohongshu.com' &&
@@ -1127,7 +1141,7 @@ async function main(cfg) {
       throw new Error('USER_TAB_CHANGED');
     return {page:result.page,url:after.url,chromeTabId:after.id,windowId:after.windowId,owned:false};
   }
-  if (!['profiles','doctor','create','lease_status','probe_registered_target','locate_registered_url','registered_window_state','metadata','identity','capture','verified_capture','advance','navigate','reload','activate','close','deep','screenshot','media_state','media_select','scroll_diagnose','comment_diagnose','comment_media_state','comment_media_focus','comment_media_open','comment_media_viewer_state','comment_media_display_state','comment_media_enlarge','comment_media_restore'].includes(cfg.action)) throw new Error('ACTION_NOT_ALLOWED');
+  if (!['profiles','doctor','create','lease_status','probe_registered_target','locate_registered_url','registered_window_state','metadata','identity','profile_header','capture','verified_capture','advance','navigate','reload','activate','close','deep','screenshot','media_state','media_select','scroll_diagnose','comment_diagnose','comment_media_state','comment_media_focus','comment_media_open','comment_media_viewer_state','comment_media_display_state','comment_media_enlarge','comment_media_restore'].includes(cfg.action)) throw new Error('ACTION_NOT_ALLOWED');
   const pkg=path.resolve(cfg.packageRoot);
   const meta=JSON.parse(fs.readFileSync(path.join(pkg,'package.json'),'utf8'));
   if (meta.name!=='@jackwener/opencli' || meta.version!=='2.0.2') throw new Error('CAPABILITY_MISMATCH');
@@ -1240,6 +1254,7 @@ async function main(cfg) {
     const check=await evaluateOnce(`(${domSource(inspectDom)})(${JSON.stringify(opts)})`);
     if (check.error) throw new Error(check.error);
     if (cfg.action==='identity') return {...check,page:actualPage,windowId:target.windowId ?? null};
+    if (cfg.action==='profile_header') return await evaluateOnce(buildProfileHeaderExpression(cfg));
     if (cfg.action==='registered_window_state') {
       const {sendCommand}=await load('browser/daemon-client.js');
       return await registeredWindowState(sendCommand,cfg,target.url,{...check,page:actualPage},async()=>{
