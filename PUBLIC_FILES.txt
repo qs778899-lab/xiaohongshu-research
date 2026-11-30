@@ -126,6 +126,7 @@ scripts/test_native_saved_body.py
 scripts/test_note_link_return.mjs
 scripts/test_note_link_return.py
 scripts/test_note_pre_navigation_resume.py
+scripts/test_note_precreate_resume.py
 scripts/test_note_recovery.py
 scripts/test_observed_review.py
 scripts/test_page_presence.py
@@ -189,6 +190,7 @@ scripts/xhs_native.py
 scripts/xhs_native_recovery.py
 scripts/xhs_note_link_return.mjs
 scripts/xhs_note_link_return.py
+scripts/xhs_note_precreate_resume.py
 scripts/xhs_note_recovery.py
 scripts/xhs_observed_review.py
 scripts/xhs_page_presence.py

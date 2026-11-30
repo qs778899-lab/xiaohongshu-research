@@ -128,6 +128,12 @@ xhs_note_recovery.py --project P attest --binding B --probe RETURNED_PROBE_JSON 
 
 ## 回归及发布
 
+### 独立标签的核验在创建前被拒
+
+若同一 `probe` 已归档精确的 `FORK_HOME_REVERIFICATION_REQUIRED`，且没有任何新角色创建意图、正常页观察或成功探针，可使用 `xhs_note_precreate_resume.py --project P --binding OLD --attempt ORIGINAL_ATTEMPT --new-binding NEW --authorization "已有持续研究授权"` 接续原核验。它重新核对原错误、原账号、同一正常目标、全部来源哈希和未变化的 STOP；只消费原尝试下的一次接续，不重放失效帖导航。
+
+接续建立独立的 `probe_only` 绑定，不复制或修改旧派生授权；旧错误标签只作为不拥有的审计引用。正常页必须实际核对同账号并读取正文，再用原 `xhs_note_recovery.py attest --binding NEW` 和实际阅读回执签发仅网页凭据。原绑定、父标签、失败现场和 STOP 原字节保留，原受限帖仍排除。创建、导航或结果不明均不可再次接续，也不能换新绑定名称重试。普通验证码、账号限制、其他错误以及已有创建意图不适用。
+
 运行 test_bridge.py、test_bridge_dom.mjs、test_account_guard.py、test_batch.py、test_autonomous_work.py、test_native.py 和 test_deep_comments.mjs；验证实际版本 doctor。离线测试不能代替 profile_alpha 上的三排序、评论、作者分页及后台切换验收。
 
 只同步经过测试的脚本与说明；同步前比对桌面副本哈希防止覆盖其他任务新修改。运行环境、原文、绑定、账号 ID 和授权记录留在项目外部，不放进 skill。
