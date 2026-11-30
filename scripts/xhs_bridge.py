@@ -1512,12 +1512,16 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
             data['sortVerification']=verified_sort
         if stage in {'search','author'}:
             previous_top=p.get('bridge',{}).get('cursor',{}).get('scrollTop',0)
+            # Restore after an actual backward jump, not merely because this
+            # document remains below a historical high-water mark. Otherwise
+            # the same anchor can rewind every unit and manufacture progress.
+            observed_top=p.get('bridge',{}).get('last_observed_position',{}).get('scrollTop',previous_top)
             # Restore only a recorded position; lazy loading can clamp it. Each
             # attempt captures the actually rendered intermediate page before
             # another bounded scroll, so replay cannot silently skip discoveries.
             for attempt in range(3):
                 current_top=(data.get('position') or {}).get('scrollTop',0)
-                if current_top>=previous_top or data.get('explicitEnd'):break
+                if current_top>=observed_top or data.get('explicitEnd'):break
                 store_capture(project,project.task(task['id']),data,count_stall=False)
                 anchor=p.get('bridge',{}).get('cursor',{}).get('lastNoteId')
                 restoration=driver.call('advance',b,role,resumeTop=previous_top,anchor=anchor,**args)

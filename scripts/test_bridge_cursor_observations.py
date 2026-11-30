@@ -81,7 +81,7 @@ class CursorObservationTests(unittest.TestCase):
         for count in range(1,4):
             b.collect_one(self.p,self.binding,driver,self.p.task(self.tid),force_advance=True)
             self.assertEqual(self.progress()['stalled_count'],count)
-        pr=self.progress();self.assertEqual(len(driver.restores),3);self.assertEqual(driver.forward_count,3)
+        pr=self.progress();self.assertEqual(len(driver.restores),1);self.assertEqual(driver.forward_count,3)
         self.assertEqual(pr['fault']['code'],'PAGINATION_STALLED');self.assertTrue(pr['fault']['hold'])
         self.assertTrue(pr['awaiting_review']);self.assertFalse(pr['collection_end'])
         self.assertEqual(pr['cursor'],self.original_cursor)
@@ -129,6 +129,56 @@ class CursorObservationTests(unittest.TestCase):
         b.collect_one(self.p,self.binding,driver,self.p.task(self.tid))
         pr=self.progress();self.assertEqual(len(driver.restores),1);self.assertEqual(pr['stalled_count'],1)
         self.assertEqual(pr['cursor'],self.original_cursor);self.assertFalse(pr['collection_end'])
+
+    def test_unchanged_anchor_does_not_rewind_each_forward_unit(self):
+        driver=ClampedDriver(maximum=2000,anchor_top=300)
+        b.collect_one(self.p,self.binding,driver,self.p.task(self.tid),force_advance=True)
+        self.assertEqual(driver.top,800)
+        b.collect_one(self.p,self.binding,driver,self.p.task(self.tid),force_advance=True)
+        self.assertEqual(driver.top,1300)
+        self.assertEqual(len(driver.restores),1)
+        self.assertEqual(self.progress()['last_observed_position']['scrollTop'],1300)
+        self.assertEqual(self.progress()['stalled_count'],0)
+
+    def test_shorter_document_anchor_cycle_becomes_a_real_stall(self):
+        for stage in ('search','author'):
+            with self.subTest(stage=stage):
+                # A fresh fixture avoids sharing progress between stage cases.
+                f=CursorObservationTests();f.setUp()
+                try:
+                    if stage=='author':
+                        task=f.p.task(f.tid);task['payload'].update(stage='author',bridge_url='https://www.xiaohongshu.com/user/profile/'+fixture.NOTE)
+                        f.p.db.execute('UPDATE tasks SET payload=? WHERE id=?',(xp.dumps(task['payload']),f.tid));f.p.db.commit()
+                        f.binding={'context_id':f.binding['context_id'],'account_uid':f.binding['account_uid'],
+                                   'tabs':{'detail':{'page':'detail','owned':True}}}
+                    driver=ClampedDriver(maximum=371,anchor_top=88.5,stage=stage)
+                    for _ in range(4):
+                        b.collect_one(f.p,f.binding,driver,f.p.task(f.tid),force_advance=True)
+                    pr=f.progress()
+                    self.assertEqual(len(driver.restores),1)
+                    self.assertEqual(pr['stalled_count'],3)
+                    self.assertEqual(pr['fault']['code'],'PAGINATION_STALLED')
+                    self.assertFalse(pr['collection_end'])
+                    self.assertEqual(pr['cursor'],f.original_cursor)
+                    self.assertEqual(pr.get('reviewed_hashes',[]),[])
+                finally:f.tearDown()
+
+    def test_real_document_reset_still_restores_after_a_successful_unit(self):
+        driver=ClampedDriver(maximum=2000,anchor_top=300)
+        b.collect_one(self.p,self.binding,driver,self.p.task(self.tid),force_advance=True)
+        driver.top=0
+        b.collect_one(self.p,self.binding,driver,self.p.task(self.tid),force_advance=True)
+        self.assertEqual(len(driver.restores),2)
+        self.assertEqual(self.progress()['last_observed_position']['scrollTop'],800)
+        self.assertFalse(self.progress()['collection_end'])
+
+    def test_legacy_progress_without_actual_position_still_uses_saved_cursor(self):
+        task=self.p.task(self.tid);task['payload']['bridge'].pop('last_observed_position')
+        self.p.db.execute('UPDATE tasks SET payload=? WHERE id=?',(xp.dumps(task['payload']),self.tid));self.p.db.commit()
+        driver=ClampedDriver(maximum=2000,anchor_top=300)
+        b.collect_one(self.p,self.binding,driver,self.p.task(self.tid),force_advance=True)
+        self.assertEqual(len(driver.restores),1)
+        self.assertEqual(driver.restores[0]['resumeTop'],1066)
 
 
 if __name__=='__main__':unittest.main()
