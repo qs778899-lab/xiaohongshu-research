@@ -1436,7 +1436,7 @@ def prepare_target(project,b,driver,task,*,text_only=False):
     return url,role,args
 
 
-def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=None,discovered_reply_probe=None):
+def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=None,discovered_reply_probe=None,fast_mode=False):
     p=task['payload'];stage=p['stage']
     reply_marker=discovered_reply_probe or active_discovered_reply_scope(project,task)
     if reply_marker is not None:
@@ -1456,7 +1456,9 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                 or root_repair_probe.get('noteId')!=p['target']
                 or root_repair_probe.get('acquisition')!=len(attempt.get('observations',[]))+1):
             raise BridgeError('ROOT_REPAIR_PROBE_AUTHORITY_REQUIRED')
-    url,role,args=prepare_target(project,b,driver,task,text_only=True)
+    from xhs_fast_capture import capture_current_body
+    fast_hit=capture_current_body(project,b,driver,task) if fast_mode else None
+    url,role,args=fast_hit[:3] if fast_hit else prepare_target(project,b,driver,task,text_only=True)
     if stage in {'roots','replies'}:
         shared=project.path/'bridge'/'comment-progress'/(p['target']+'.json')
         prior=legacy.read_json(shared,p.get('bridge',{}).get('comments',{}))
@@ -1485,7 +1487,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
                 thread['state']='visible_replies_read'
                 thread['prior_capture_source']=old.get('last_snapshot','')
     else:
-        data=ready_capture(project,b,driver,role,args)
+        data=fast_hit[3] if fast_hit else ready_capture(project,b,driver,role,args)
         if stage=='search':
             label={'general':'综合','latest':'最新','popular':'最多点赞'}[p['sort']]
             if label not in data.get('selected',[]):
@@ -2148,7 +2150,7 @@ def observed_comment_ids(project,note):
     return ids
 
 
-def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=None,review_limit=20,search_pages=5,round_id=None,home_restore_authorization=None,**unused):
+def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=None,review_limit=20,search_pages=5,round_id=None,home_restore_authorization=None,fast_mode=False,**unused):
     from xhs_batch import batch_lock,select_ready,routing_group
     from xhs_concurrency import browser_turn
     from xhs_queue import QueueCheckpoint
@@ -2222,7 +2224,7 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                                 if background_visibility_candidate(task,b):
                                     r=collect_background_visibility_probe(db,b,driver,task,'Explicit background text mode; verify the saved visibility hold once')
                                 elif task['payload'].get('bridge',{}).get('fault',{}).get('code')=='PAGINATION_STALLED':r=repair_pagination(db,b,driver,task)
-                                else:r=collect_one(db,b,driver,task)
+                                else:r=collect_one(db,b,driver,task,**({"fast_mode":True} if fast_mode else {}))
                             except Exception as exc:save_failure(project,name,b,exc,keys);raise
                             b['state']='ready';b['last_success']={'task':task['id'],'at':legacy.now()};save_binding(project,name,b)
                 except QueueCheckpoint as exc:

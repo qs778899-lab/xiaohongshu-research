@@ -108,6 +108,8 @@ scripts/test_empty_end.py
 scripts/test_empty_ui_probe.mjs
 scripts/test_expired_link_return.py
 scripts/test_extension_compatibility.py
+scripts/test_fast_capture.py
+scripts/test_fast_capture.mjs
 scripts/test_flow.py
 scripts/test_fork_role_recovery.py
 scripts/test_inline_emoji.py
@@ -175,6 +177,7 @@ scripts/xhs_current_page_recovery.py
 scripts/xhs_current_search_recovery.py
 scripts/xhs_expired_link_return.py
 scripts/xhs_extension_compatibility.py
+scripts/xhs_fast_capture.py
 scripts/xhs_flow.py
 scripts/xhs_fork_role_recovery.py
 scripts/xhs_local.py
