@@ -154,3 +154,9 @@ xhs_project_tab.py --project P --parent-project SOURCE --binding CURRENT_PARENT 
 入口核对原创建、消费和失败链，先验证当前父账号、原窗口和未变化的 STOP，再只读探测原精确标签确实不存在。探测不会创建或选择页面。只有明确不存在才创建一次替代首页；在此之前已登记账号及项目的不可变消费记录。原标签仍在、未知错误、创建结果不明或替代再次丢失均不再建页，不通过换项目重试。
 
 替代首页仍须完成 `inspect`、真实搜索、正常正文和实际审读／`attest`。若仅新首页焦点失败，沿原 `finish-inspection` 接续同一个替代；本入口再次调用只收尾已完成的检查，不重放创建。已有身份或搜索进度、验证码和新的 STOP 不适用此分支。
+
+## 先自主接续后台文字任务
+
+原用户标签失联或前台窗口不属于研究页，不等于需要用户新开标签。已有持续开页授权、有效的非派生 manual 网页凭据且 STOP 未变时，优先运行 `xhs_continue_background.py --project P --parent ORIGINAL --binding CHILD --intent STABLE_INTENT --authorization "实际已有授权"`。它组合已有 `fork-binding` 和 `text-mode background`：在原配置创建并核验独立研究标签，不读取、选择、导航或前置父用户标签，不请求 Chrome 应用或窗口焦点。
+
+固定 intent；原有消费记录、未知创建结果及失败接续边界不变。新标签仍须实际读取正常研究正文；首页准备成功不代表评论、媒体或查询完成。派生绑定再次丢失时用原 `recover`／精确角色恢复流程，不递归派生。凭据过期、新 STOP 或验证码不能用此入口绕过，再按相应恢复流程处理。文字采集不依赖窗口前置；截图及视频的可见性缺口独立保留。

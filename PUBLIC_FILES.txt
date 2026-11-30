@@ -200,3 +200,5 @@ scripts/xhs_rounds.py
 scripts/xhs_search.py
 scripts/xhs_search_ab.py
 scripts/xhs_source404_recovery.py
+scripts/xhs_continue_background.py
+scripts/test_continue_background.py
