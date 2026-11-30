@@ -842,13 +842,27 @@ async function readRenderedBatch(options) {
         submittedAt: Date.now(), minimumWaitMs: 400, beforeObservedRootIds: [...previousObserved],
         beforeRootKeys: [...seenInPass], selectionBasis, selectedBefore: scrollMetrics(actualScroller), candidates: scrollCandidates};
     }
+    const scrollBefore = scrollMetrics(actualScroller);
     actualScroller.scrollTo(0, actualScroller.scrollHeight);
+    const scrollAfter = scrollMetrics(actualScroller);
+    // Background lazy loaders can wait for a scroll event even when reply
+    // expansion already left this verified container at its bottom. A no-op
+    // scrollTo emits no browser scroll event. Keep the existing action budget.
+    const bottomUnchanged = Number.isFinite(scrollBefore.scrollTop) &&
+      scrollBefore.scrollTop === scrollAfter.scrollTop &&
+      scrollAfter.scrollTop >= scrollAfter.scrollHeight - scrollAfter.clientHeight - 1;
+    let scrollEventDispatched = false;
+    if (bottomUnchanged && typeof actualScroller.dispatchEvent === 'function' && typeof Event === 'function') {
+      actualScroller.dispatchEvent(new Event('scroll', {bubbles: true}));
+      scrollEventDispatched = true;
+    }
     scrollRounds++;
     if (rootRepairProbe) repairScrolls++;
     if (rootScrollProgress) {
       rootScrollProgress.attempts++;
       rootScrollProgress.pendingIntent.state = 'scroll_submitted';
       rootScrollProgress.pendingIntent.selectedAfter = scrollMetrics(actualScroller);
+      rootScrollProgress.pendingIntent.scrollEventDispatched = scrollEventDispatched;
       rootScrollProgress.state = 'waiting_for_render';
     }
     for (let poll = 0; poll < 15 && withinBudget(); poll++) {
