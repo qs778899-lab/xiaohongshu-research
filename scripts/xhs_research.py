@@ -65,38 +65,36 @@ def bind_account(run, chrome_root, profile_key):
 
 @contextmanager
 def account_lock(run):
-    """Nonblocking process lock; reentrant for nested adapters in this process."""
+    """Shared account lease; only nested adapters in the owning thread reenter."""
     guard = account_dir(run)
     if guard is None:
         # Legacy/offline callers remain compatible. All new login sessions bind.
         ensure_active(run)
         yield
         return
-    lock = guard / "collection.lock"
-    key = str(lock)
-    if key in _ACCOUNT_LOCKS:
-        ensure_active(run)
-        yield
-        return
-    from xhs_account_identity import related_keys, account_lease
+    from xhs_account_identity import account_lease, lock_file
     profile_key = read_json(Path(run) / "account.json", {}).get("key")
-    if len(related_keys(profile_key)) > 1:
-        with account_lease(profile_key):
+    if profile_key is None:
+        # Compatibility with offline adapters supplying their own guard path.
+        # Real account_dir always returns None or a validated account binding.
+        key = str(guard / 'collection.lock')
+        owner = (os.getpid(), threading.get_ident())
+        if _ACCOUNT_LOCKS.get(key) == owner:
             ensure_active(run)
             yield
+            return
+        with lock_file(guard / 'collection.lock'):
+            _ACCOUNT_LOCKS[key] = owner
+            try:
+                ensure_active(run)
+                yield
+            finally:
+                if _ACCOUNT_LOCKS.get(key) == owner:
+                    _ACCOUNT_LOCKS.pop(key, None)
         return
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise CollectionBusy("Another session is collecting this account") from None
-        _ACCOUNT_LOCKS[key] = fd
+    with account_lease(profile_key):
         ensure_active(run)
         yield
-    finally:
-        _ACCOUNT_LOCKS.pop(key, None)
-        os.close(fd)
 
 FORMAT = "xiaohongshu-research-v1"
 DOMAINS = {".xiaohongshu.com", "xiaohongshu.com", "www.xiaohongshu.com", "edith.xiaohongshu.com"}

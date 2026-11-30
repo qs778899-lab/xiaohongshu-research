@@ -4,8 +4,26 @@ import fcntl
 import hashlib
 import os
 import re
+import threading
+import time
 
 import xhs_research as legacy
+
+_OPEN_LOCK_FDS = set()
+
+
+def _after_fork():
+    # A forked child must neither inherit reentrancy nor keep its parent's
+    # flock alive after the parent exits. Closing a duplicate does not unlock
+    # the parent's still-open descriptor.
+    for fd in _OPEN_LOCK_FDS:
+        os.close(fd)
+    _OPEN_LOCK_FDS.clear()
+    legacy._ACCOUNT_LOCKS.clear()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_after_fork)
 
 
 def uid_key(uid):
@@ -15,16 +33,25 @@ def uid_key(uid):
 
 
 @contextmanager
-def lock_file(path):
+def lock_file(path, *, wait_seconds=0.0):
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    _OPEN_LOCK_FDS.add(fd)
+    owner_pid = os.getpid()
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise legacy.CollectionBusy("Account identity or collection is busy") from None
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise legacy.CollectionBusy("Account identity or collection is busy") from None
+                time.sleep(min(0.02, max(0, deadline - time.monotonic())))
         yield
     finally:
-        os.close(fd)
+        if os.getpid() == owner_pid:
+            _OPEN_LOCK_FDS.discard(fd)
+            os.close(fd)
 
 
 def registry():
@@ -39,13 +66,18 @@ def associate(uid, profile_key):
     if not re.fullmatch(r"[a-f0-9]{64}", profile_key):
         raise legacy.ResearchError("Expected existing profile guard key")
     root = legacy.account_root()
-    with lock_file(root / "identity-registry.lock"):
+    with lock_file(root / "identity-registry.lock", wait_seconds=1.0):
         data = registry()
         # Preserve old associations: a profile changing login must not clear STOP.
         group = data.setdefault(key, {"uid": uid, "profile_keys": []})
         if profile_key not in group["profile_keys"]:
-            group["profile_keys"].append(profile_key)
-        legacy.write_json(root / "public-identities.json", data)
+            # A registry edit can merge two formerly independent lock groups.
+            # Never merge while either group is collecting, even in this thread.
+            with ExitStack() as stack:
+                for member in related_keys(profile_key, uid):
+                    stack.enter_context(lock_file(guard_directory(member) / "collection.lock"))
+                group["profile_keys"].append(profile_key)
+                legacy.write_json(root / "public-identities.json", data)
     return key
 
 
@@ -95,23 +127,26 @@ def check_stops(keys, web_stop_exceptions=None, web_note_recovery=None):
 
 @contextmanager
 def account_lease(profile_key, uid=None, web_stop_exceptions=None, web_note_recovery=None):
-    # Registry lock prevents adding an alias halfway through lock acquisition.
-    with lock_file(legacy.account_root() / "identity-registry.lock"):
-        keys = related_keys(profile_key, uid)
-        with ExitStack() as stack:
-            acquired = []
-            try:
+    # Resolve aliases and acquire their locks atomically, then release the
+    # global registry before browser work. Only the owning thread may reenter.
+    owner = (os.getpid(), threading.get_ident())
+    acquired = []
+    with ExitStack() as stack:
+        try:
+            with lock_file(legacy.account_root() / "identity-registry.lock", wait_seconds=1.0):
+                keys = related_keys(profile_key, uid)
                 for key in keys:
                     lock = guard_directory(key) / "collection.lock"
-                    if str(lock) in legacy._ACCOUNT_LOCKS:
+                    if legacy._ACCOUNT_LOCKS.get(str(lock)) == owner:
                         continue
                     stack.enter_context(lock_file(lock))
-                    legacy._ACCOUNT_LOCKS[str(lock)] = True
+                    legacy._ACCOUNT_LOCKS[str(lock)] = owner
                     acquired.append(str(lock))
-                check_stops(keys,web_stop_exceptions,web_note_recovery)
-                yield keys
-            finally:
-                for lock in acquired:
+            check_stops(keys,web_stop_exceptions,web_note_recovery)
+            yield keys
+        finally:
+            for lock in acquired:
+                if legacy._ACCOUNT_LOCKS.get(lock) == owner:
                     legacy._ACCOUNT_LOCKS.pop(lock, None)
 
 

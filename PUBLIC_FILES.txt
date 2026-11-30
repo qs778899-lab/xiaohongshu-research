@@ -95,6 +95,7 @@ scripts/test_caption_review.py
 scripts/test_comment_media_guard.py
 scripts/test_comment_structure_diagnostic.py
 scripts/test_comment_structure_dom.mjs
+scripts/test_concurrent_sessions.py
 scripts/test_connector_health.mjs
 scripts/test_context.py
 scripts/test_current_page_recovery.py

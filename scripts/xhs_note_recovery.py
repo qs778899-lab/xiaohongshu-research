@@ -72,18 +72,18 @@ def immutable(path,value):
 @contextmanager
 def locked_stops(profile,uid):
     """Offline/probe synchronization only; it does not permit normal collection."""
-    with identity.lock_file(identity.legacy.account_root()/'identity-registry.lock'):
-        keys=identity.related_keys(profile,uid)
-        with ExitStack() as stack:
-            acquired=[]
-            try:
+    with ExitStack() as stack:
+        acquired=[]
+        try:
+            with identity.lock_file(identity.legacy.account_root()/'identity-registry.lock',wait_seconds=1.0):
+                keys=identity.related_keys(profile,uid)
                 for key in keys:
                     lock=identity.guard_directory(key)/'collection.lock'
                     require(str(lock) not in identity.legacy._ACCOUNT_LOCKS,'RECOVERY_NOT_REENTRANT')
                     stack.enter_context(identity.lock_file(lock));identity.legacy._ACCOUNT_LOCKS[str(lock)]=True;acquired.append(str(lock))
-                yield keys
-            finally:
-                for key in acquired:identity.legacy._ACCOUNT_LOCKS.pop(key,None)
+            yield keys
+        finally:
+            for key in acquired:identity.legacy._ACCOUNT_LOCKS.pop(key,None)
 
 
 def current_stops(keys):
