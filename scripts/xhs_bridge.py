@@ -643,7 +643,13 @@ def ready_capture(project,b,driver,role,args):
         except BridgeError as exc:
             if exc.code=='BACKGROUND_LAYOUT_UNSETTLED':layout_unsettled=True
             elif exc.code not in {'CONTENT_LOADING','IDENTITY_UNCONFIRMED'}:raise
-            if attempt<2:time.sleep(1)
+            if attempt<2:
+                # Background listing hydration can exceed the old two-second
+                # window. Keep three guarded observations and no extra actions.
+                listing=(args.get('backgroundText') is True and
+                         args.get('stage') in {'search','author'})
+                time.sleep(10 if listing and exc.code in {
+                    'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'} else 1)
     if layout_unsettled:
         # A newly navigated background search may have decoded cards but no
         # masonry layout yet. Select only the registered owned tab once; keep
@@ -664,7 +670,7 @@ def ready_capture(project,b,driver,role,args):
             raise BridgeError('TARGET_RELATION_UNCONFIRMED')
         verify_tab(driver,b,role)
         for attempt in range(3):
-            time.sleep(1)
+            time.sleep(2 if args.get('stage') in {'search','author'} else 1)
             try:return driver.call('capture',b,role,**args)
             except BridgeError as exc:
                 if exc.code not in {'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'}:raise
