@@ -757,8 +757,8 @@ process.stdout.write('Zero-count/end evidence checks passed: placeholders, async
   assert.ok(result.partial.results.length);
 }
 
-function rootPagingFixture() {
-  const f = manyRootsFixture(2);
+function rootPagingFixture(count = 2) {
+  const f = manyRootsFixture(count);
   const state = {now: 10000, scrolls: 0, visible: 1, end: false};
   for (const parent of f.parents) parent.querySelectorAll = () => [];
   const container = {tagName: 'DIV', className: 'comments-container', scrollTop: 0,
@@ -976,6 +976,70 @@ for(const options of [{outsideScope:true},{zeroHeight:true}]) {
   assert.equal(result.deepCoverage.rootPaginationState, 'pending');
   assert.equal(result.deepCoverage.explicitEnd, false);
   assert.equal(result.results.length, 2);
+}
+
+// A new document can progressively render parents which are all in history.
+// That is page-loading progress, without discovering a new historical ID.
+{
+  const f = rootPagingFixture(3);f.context.performance = {timeOrigin: 5000};
+  const queryAll = f.context.document.querySelectorAll, uid = 'e'.repeat(24);
+  f.context.document.querySelectorAll = selector => selector === 'a[href*="/user/profile/"]'
+    ? [{innerText: '我', href: 'https://www.xiaohongshu.com/user/profile/' + uid}] : queryAll(selector);
+  f.context.Date = {now: () => ++f.state.now};
+  const r = await bridgeRead(f, {observedRootIds: [...f.ids]}, {accountUid: uid});
+  assert.equal(r.uid, uid, 'Archive the UID actually checked in the final rendered page');
+  assert.ok(r.deepCoverage.documentObservation.observedAt >= r.deepCoverage.rootScrollProgress.pendingIntent.submittedAt,
+    'The completed capture timestamp must include the scroll intention created during this capture');
+  assert.ok(r.deepCoverage.documentObservation.observedAt >= r.deepCoverage.documentObservation.startedAt);
+}
+{
+  const f = rootPagingFixture(3);f.context.performance = {timeOrigin: 5000};
+  let r = await bridgeRead(f, {observedRootIds: [...f.ids]});
+  for (let visible = 2; visible <= 3; visible++) {
+    f.state.visible = visible;f.state.now += 10000;
+    r = await bridgeRead(f, savedProgress(r));
+    assert.equal(r.deepCoverage.rootScrollProgress.stalledRounds, 0,
+      'Rendering another known parent in this document must not count as a stall');
+    assert.equal(r.deepCoverage.rootScrollProgress.lastObservation.state, 'known_root_ids_restored');
+    assert.deepEqual(Array.from(r.deepCoverage.rootScrollProgress.lastObservation.restoredRootIds), [f.ids[visible - 1]]);
+    assert.deepEqual(Array.from(r.deepCoverage.rootScrollProgress.lastObservation.newRootIds), []);
+    assert.equal(r.deepCoverage.observedRootIds.length, 3, 'Restoration is not new historical coverage');
+    assert.notEqual(r.deepCoverage.rootPaginationState, 'complete');
+  }
+  for (let unchanged = 1; unchanged <= 3; unchanged++) {
+    f.state.now += 10000;r = await bridgeRead(f, savedProgress(r));
+    assert.equal(r.deepCoverage.rootScrollProgress.stalledRounds, unchanged);
+  }
+  assert.equal(r.deepCoverage.rootPaginationState, 'stalled');
+  assert.equal(r.deepCoverage.explicitEnd, false);
+}
+{
+  const f = rootPagingFixture(3);f.context.performance = {timeOrigin: 5000};
+  let r = await bridgeRead(f, {observedRootIds: [...f.ids]});
+  f.state.visible = 2;f.state.now += 10000;r = await bridgeRead(f, savedProgress(r));
+  for (const visible of [1, 2]) {
+    f.state.visible = visible;f.state.now += 10000;r = await bridgeRead(f, savedProgress(r));
+  }
+  assert.equal(r.deepCoverage.rootScrollProgress.stalledRounds, 2,
+    'An already restored parent cannot repeatedly reset the same-document stall');
+  assert.equal(r.deepCoverage.rootScrollProgress.documentObservedRootIds.length, 2);
+}
+{
+  const f = rootPagingFixture(3);f.context.performance = {timeOrigin: 5000};
+  let r = await bridgeRead(f, {observedRootIds: [...f.ids]});
+  const progress = savedProgress(r);progress.rootScrollProgress.stalledRounds = 1;
+  f.state.visible = 2;f.state.now += 10000;f.context.performance.timeOrigin = 19000;
+  r = await bridgeRead(f, progress);
+  assert.notEqual(r.deepCoverage.rootScrollProgress.lastObservation?.state, 'known_root_ids_restored',
+    'A scroll submitted in another document is not restoration proof');
+  assert.ok(r.deepCoverage.rootScrollProgress.stalledRounds >= 1, 'Document replacement alone does not clear stalls');
+}
+{
+  const f = rootPagingFixture(3);
+  let r = await bridgeRead(f, {observedRootIds: [...f.ids]});
+  f.state.visible = 2;f.state.now += 10000;r = await bridgeRead(f, savedProgress(r));
+  assert.equal(r.deepCoverage.rootScrollProgress.stalledRounds, 1,
+    'Missing actual document identity cannot authorise known-parent restoration');
 }
 
 // Web-only collection can finish the visible scope without inventing API reply totals.

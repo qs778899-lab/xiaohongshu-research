@@ -6,6 +6,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1898,6 +1899,56 @@ def comment_repair_evidence(project,note):
     return {'ids':ids,'rendered':rendered,'checkpoints':checkpoints,'hashes':hashes,'root_ids':root_ids,'root_ends':root_ends}
 
 
+def restored_root_render_progress(project,binding,task,previous_snapshot,current,known_roots):
+    """Require two same-document captures and a real scroll, not historical counts."""
+    coverage=current.get('deepCoverage',{});cursor=coverage.get('rootScrollProgress',{})
+    observed=cursor.get('lastObservation',{})
+    if (task['payload'].get('stage')!='roots' or coverage.get('rootPaginationState')=='stalled'
+            or observed.get('state')!='known_root_ids_restored' or not isinstance(previous_snapshot,str)):
+        return []
+    source=Path(previous_snapshot);note=task['payload']['target']
+    if source.parent!=project.path/'bridge'/'raw' or source.name!=source.stem+'.json':return []
+    previous=comment_scope_source(project,source.stem,note)
+    if not binding.get('account_uid') or previous.get('uid')!=binding['account_uid'] or current.get('uid')!=binding['account_uid']:
+        return []
+    old_coverage=previous.get('deepCoverage',{});old_cursor=old_coverage.get('rootScrollProgress',{})
+    pending=old_cursor.get('pendingIntent') or {}
+    old_doc=old_coverage.get('documentObservation',{});new_doc=coverage.get('documentObservation',{})
+    def real(value):return type(value) in (int,float) and math.isfinite(value)
+    epoch=old_doc.get('timeOrigin');first_at=old_doc.get('observedAt');last_at=new_doc.get('observedAt')
+    submitted=pending.get('submittedAt');wait=pending.get('minimumWaitMs');seen_at=observed.get('observedAt')
+    if (not all(real(v) for v in [epoch,first_at,last_at,submitted,wait,seen_at]) or epoch<=0 or wait<=0
+            or not epoch<=submitted<=first_at<=last_at or not submitted+wait<=seen_at<=last_at
+            or any(v!=epoch for v in [new_doc.get('timeOrigin'),pending.get('documentTimeOrigin'),
+                old_cursor.get('documentTimeOrigin'),cursor.get('documentTimeOrigin'),observed.get('documentTimeOrigin')])
+            or pending.get('state')!='scroll_submitted' or type(pending.get('attempt')) is not int
+            or pending['attempt']<1 or observed.get('attempt')!=pending['attempt']):return []
+    def ids(value):
+        if (not isinstance(value,list) or any(not isinstance(v,str) or not re.fullmatch('[a-fA-F0-9]{16,40}',v) for v in value)
+                or len(value)!=len(set(value))):return None
+        return set(value)
+    restored=ids(observed.get('restoredRootIds'));before=ids(pending.get('beforeDocumentObservedRootIds'))
+    old_seen=ids(old_cursor.get('documentObservedRootIds'));after_seen=ids(cursor.get('documentObservedRootIds'))
+    historical=ids(pending.get('beforeObservedRootIds'))
+    if (not restored or before is None or old_seen is None or after_seen is None or historical is None
+            or before!=old_seen or restored & before or not restored <= (known_roots & historical)
+            or not (before | restored) <= after_seen):return []
+    rendered={r.get('commentId') for r in current.get('results',[]) if not r.get('is_reply') and not r.get('parentCommentId')}
+    if not restored<=rendered:return []
+    start=pending.get('selectedBefore') or {};end=pending.get('selectedAfter') or {}
+    if not all(real(v.get(k)) for v in [start,end] for k in ['scrollTop','scrollHeight','clientHeight']):return []
+    forward=end['scrollTop']>start['scrollTop']
+    bottom_event=(pending.get('scrollEventDispatched') is True and start['scrollTop']==end['scrollTop']
+        and end['scrollTop']>=end['scrollHeight']-end['clientHeight']-1)
+    if (not (forward or bottom_event) or min(start['scrollTop'],end['scrollTop'])<0
+            or any(v['clientHeight']<=0 or v['scrollHeight']<=v['clientHeight'] for v in [start,end])
+            or pending.get('selectionBasis') not in {'comments_ancestor','active_note_scroller',
+                'verified_legacy_note_scroller','document_scrolling_element'}
+            or not any(c.get('eligible') is True and c.get('scopeVerified') is True for c in pending.get('candidates',[]))):
+        return []
+    return sorted(restored)
+
+
 def verify_comment_local_fix(project,b,driver,task,basis):
     """One code-version probe, at most two paced acquisitions, never a retry loop."""
     from xhs_batch import batch_lock
@@ -1947,8 +1998,13 @@ def verify_comment_local_fix(project,b,driver,task,basis):
                 needs_review=verified
                 new_roots=len(after['root_ids']-before['root_ids'])
                 latest=json.loads(Path(result['snapshot']).read_text()).get('deepCoverage',{})
+                restored_roots=[]
                 if fault['code']=='COMMENT_PAGINATION_STALLED':
-                    verified=bool(new_roots or after['root_ends']-before['root_ends'])
+                    previous_snapshot=attempt['observations'][-1].get('snapshot') if attempt['observations'] else None
+                    restored_roots=restored_root_render_progress(project,b,task,previous_snapshot,
+                        json.loads(Path(result['snapshot']).read_text()),before['root_ids'])
+                    verified=bool(new_roots or after['root_ends']-before['root_ends'] or restored_roots)
+                    needs_review=needs_review or bool(restored_roots)
                 if fault['code']==COMMENT_BODY_GAP_FAULT:
                     # New text elsewhere does not fix the held prefix-only floor.
                     verified=bool(verified and reviewed_comment_state(project,project.task(task['id']))['complete'])
@@ -1956,6 +2012,7 @@ def verify_comment_local_fix(project,b,driver,task,basis):
                 observation={'at':legacy.now(),'acquisition':index+1,'snapshot':result.get('snapshot'),
                     'new_comment_ids':new_ids,'new_rendered_versions':new_rendered,'new_verified_checkpoints':new_checkpoints,
                     'new_root_comment_ids':new_roots,
+                    'restored_root_ids':restored_roots,'root_restoration_progress_verified':bool(restored_roots),
                     'verified':verified,'requires_codex_review':needs_review}
                 observation['archive']=archive(f'observation-{index+1}.json',observation)
                 attempt['observations'].append(observation)
@@ -1965,6 +2022,7 @@ def verify_comment_local_fix(project,b,driver,task,basis):
                 if verified or index==1:
                     final=dict(result,repair_verified=verified,new_note_ids=0,scroll_advanced=False,new_comment_ids=new_ids,
                         new_root_comment_ids=new_roots,
+                        restored_root_ids=restored_roots,root_restoration_progress_verified=bool(restored_roots),
                         new_rendered_versions=new_rendered,checkpoint_advanced=bool(new_checkpoints),
                         collection_attempts=index+1,requires_codex_review=needs_review,
                         awaiting_review=needs_review or result.get('awaiting_review',False),metrics=driver.metrics)

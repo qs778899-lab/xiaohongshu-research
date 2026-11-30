@@ -59,6 +59,9 @@ async function readRenderedBatch(options) {
     pendingIntent: priorRootScroll.pendingIntent ? {...priorRootScroll.pendingIntent,
       beforeObservedRootIds: [...(priorRootScroll.pendingIntent.beforeObservedRootIds || [])]} : null,
   } : null;
+  const documentObservedRoots = new Set(documentTimeOrigin !== null &&
+    priorRootScroll.documentTimeOrigin === documentTimeOrigin
+    ? priorRootScroll.documentObservedRootIds || [] : []);
   const previousThreads = prior.threads || {};
   const replyVisits = new Map(Object.entries(previousThreads).filter(([key, thread]) => replyScope &&
     key === 'id:' + thread.commentId && replyRootIds.has(thread.commentId) &&
@@ -86,7 +89,7 @@ async function readRenderedBatch(options) {
   let replyClicks = 0, lastReplyClickAt = options.yieldOnWait ? Math.max(0,
     ...Object.values(previousThreads).map(thread => Number.isFinite(thread.lastReplyClickAt) ? thread.lastReplyClickAt : 0)) : 0;
   let scrollRounds = 0, stalledScrollRounds = rootScrollProgress?.stalledRounds || 0, rootsInDomAtEnd = 0;
-  let processed = 0, skippedEmpty = 0, explicitEnd = false;
+  let processed = 0, skippedEmpty = 0, explicitEnd = false, observedAccountUid = null;
   const checkAccess = () => {
     if (/website-login\/(?:captcha|error)|error_code=(?:300017|300031)/.test(location.href)) throw new Error('XHS_ACCESS_RESTRICTED');
     const actualNoteId = location.href.match(/^https:\/\/www\.xiaohongshu\.com\/(?:explore|search_result|user\/profile\/[a-f0-9]{24})\/([a-zA-Z0-9]{16,40})(?:[/?#]|$)/)?.[1];
@@ -108,6 +111,7 @@ async function readRenderedBatch(options) {
       const me = Array.from(document.querySelectorAll('a[href*="/user/profile/"]')).find(e => e.innerText?.trim() === '我');
       const uid = me?.href?.match(/\/user\/profile\/([a-f0-9]{24})/)?.[1];
       if (uid !== options.accountUid) throw new Error('ACCOUNT_MISMATCH');
+      observedAccountUid = uid;
     }
     if (/website-login\/(?:captcha|error)/.test(location.href) ||
         /请求太频繁|访问频次异常|安全限制|访问链接异常|登录后查看|登录(?:后)?(?:查看|浏览|阅读)(?:全部|更多)?(?:评论|内容)|登录查看更多|登录即可查看|请登录|Scan with logged-in|Log(?:in| in) to (?:view|read)|Sign in to (?:view|read)/i.test(document.body?.innerText || '')) {
@@ -693,16 +697,33 @@ async function readRenderedBatch(options) {
     !Object.keys(previousThreads).length && !expectedIds.size && !previousObserved.size && !seenInPass.size && !needsVisit.size;
   const settleRootScroll = visible => {
     if (!rootScrollProgress) return;
-    const pending = rootScrollProgress.pendingIntent;
+    let pending = rootScrollProgress.pendingIntent;
+    if (pending?.documentTimeOrigin != null && documentTimeOrigin !== null &&
+        pending.documentTimeOrigin !== documentTimeOrigin) {
+      rootScrollProgress.lastObservation = {state: 'root_document_changed', observedAt: Date.now(),
+        attempt: pending.attempt, previousDocumentTimeOrigin: pending.documentTimeOrigin, documentTimeOrigin};
+      rootScrollProgress.pendingIntent = pending = null;
+      rootScrollProgress.state = stalledScrollRounds >= 3 ? 'stalled' : 'ready';
+    }
+    const currentIds = [...new Set(visible.map(({thread}) => thread.commentId).filter(Boolean))];
     const baseline = new Set(pending?.beforeObservedRootIds || prior.observedRootIds || []);
-    const newIds = visible.map(({thread}) => thread.commentId).filter(id => id && !baseline.has(id));
+    const newIds = currentIds.filter(id => !baseline.has(id));
+    const documentBaseline = new Set(pending?.beforeDocumentObservedRootIds || []);
+    const restoredIds = pending && documentTimeOrigin !== null && pending.documentTimeOrigin === documentTimeOrigin &&
+      Array.isArray(pending.beforeDocumentObservedRootIds)
+      ? currentIds.filter(id => baseline.has(id) && !documentBaseline.has(id) && !documentObservedRoots.has(id)) : [];
+    for (const id of currentIds) documentObservedRoots.add(id);
+    rootScrollProgress.documentTimeOrigin = documentTimeOrigin;
+    rootScrollProgress.documentObservedRootIds = [...documentObservedRoots];
     const endObserved = confirmedEmpty() || explicitEnd || (allExpectedObserved() && outstandingVisited());
-    if (newIds.length || endObserved) {
+    if (newIds.length || restoredIds.length || endObserved) {
       rootScrollProgress.stalledRounds = stalledScrollRounds = 0;
       rootScrollProgress.state = endObserved ? 'end_observed' : 'ready';
-      if (pending || newIds.length || rootScrollProgress.lastObservation?.state !== 'end_observed')
-        rootScrollProgress.lastObservation = {state: endObserved ? 'end_observed' : 'new_root_ids_observed',
-          observedAt: Date.now(), newRootIds: [...new Set(newIds)], attempt: pending?.attempt || null};
+      if (pending || newIds.length || restoredIds.length || rootScrollProgress.lastObservation?.state !== 'end_observed')
+        rootScrollProgress.lastObservation = {state: endObserved ? 'end_observed'
+          : newIds.length ? 'new_root_ids_observed' : 'known_root_ids_restored',
+          observedAt: Date.now(), newRootIds: newIds, attempt: pending?.attempt || null,
+          ...(restoredIds.length ? {restoredRootIds: restoredIds, documentTimeOrigin} : {})};
       rootScrollProgress.pendingIntent = null;
     } else if (pending) {
       const remainingWait = (pending.minimumWaitMs || 400) - (Date.now() - pending.submittedAt);
@@ -840,6 +861,7 @@ async function readRenderedBatch(options) {
     if (rootScrollProgress) {
       rootScrollProgress.pendingIntent = {state: 'scroll_intent_recorded', attempt: rootScrollProgress.attempts + 1,
         submittedAt: Date.now(), minimumWaitMs: 400, beforeObservedRootIds: [...previousObserved],
+        documentTimeOrigin, beforeDocumentObservedRootIds: [...documentObservedRoots],
         beforeRootKeys: [...seenInPass], selectionBasis, selectedBefore: scrollMetrics(actualScroller), candidates: scrollCandidates};
     }
     const scrollBefore = scrollMetrics(actualScroller);
@@ -886,7 +908,7 @@ async function readRenderedBatch(options) {
     : checkpoint ? 'pending' : confirmedEmpty() || explicitEnd || allExpectedObserved() ? 'complete'
     : stalledScrollRounds >= 3 ? 'stalled' : 'pending';
   const commentTotal = readCommentTotal() ?? initialTotal;
-  return { pageUrl: location.href, securityBlock, loginWall, notFound, commentTotal, skippedEmpty,
+  return { pageUrl: location.href, uid: observedAccountUid, securityBlock, loginWall, notFound, commentTotal, skippedEmpty,
     results: [...rows.values()], deepCoverage: {
       rootsRequested: options.roots, rootsRendered: allThreads.length, rootsProcessed: processed,
       rootsInDomAtEnd,
@@ -904,7 +926,8 @@ async function readRenderedBatch(options) {
       ...(rootScrollProgress ? {rootScrollProgress} : {}),
       ...(checkpoint ? {checkpoint, waitHandedToScheduler: !!options.yieldOnWait} : {}),
       observedRootIds: [...previousObserved], rootPaginationState, explicitEnd,
-      documentObservation: {source: 'performance.timeOrigin', timeOrigin: documentTimeOrigin, observedAt: startedAt},
+      documentObservation: {source: 'performance.timeOrigin', timeOrigin: documentTimeOrigin,
+        startedAt, observedAt: Date.now()},
       ...(rootRepairProbe ? {rootRepairObservation: {...rootRepairProbe, scrollsSubmitted: repairScrolls,
         priorRootState: priorRootScroll.state || null, priorStalledRounds: priorRootScroll.stalledRounds || 0}} : {}),
       rootEndBasis: replyScope ? null : confirmedEmpty() ? 'rendered_comment_empty_state' : explicitEnd ? 'rendered_end_signal'

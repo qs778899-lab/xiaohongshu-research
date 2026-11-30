@@ -371,6 +371,60 @@ class CommentPaginationStall(unittest.TestCase):
             b.collect_one(self.p,self.c.binding,Driver(),self.p.task(self.c.f.tid))
         self.assertEqual(self.c.progress()['fault'],self.c.original_fault)
 
+    def restored_root_pair(self):
+        task=self.p.task(self.c.f.tid);task['payload']['stage']='roots'
+        self.p.db.execute('UPDATE tasks SET payload=? WHERE id=?',(xp.dumps(task['payload']),task['id']));self.p.db.commit()
+        older='7'*24
+        row={'commentId':older,'text':'Previously archived parent','authorId':'8'*24,'is_reply':False}
+        history=copy.deepcopy(self.stalled);history['uid']=fixture.UID
+        history['results'].append(row);history['deepCoverage']['observedRootIds'].append(older)
+        b.store_capture(self.p,self.p.task(task['id']),history)
+        first=copy.deepcopy(self.c.snapshot);first['uid']=fixture.UID
+        first['deepCoverage'].update(observedRootIds=[ROOT,older],documentObservation={'timeOrigin':5000,'observedAt':10000})
+        first['deepCoverage']['rootScrollProgress']={'noteId':fixture.NOTE,'documentTimeOrigin':5000,
+            'documentObservedRootIds':[ROOT],'state':'waiting_for_render','attempts':4,'stalledRounds':3,
+            'pendingIntent':{'state':'scroll_submitted','attempt':4,'submittedAt':10000,'minimumWaitMs':400,
+                'documentTimeOrigin':5000,'beforeDocumentObservedRootIds':[ROOT],
+                'beforeObservedRootIds':[ROOT,older],'beforeRootKeys':['id:'+ROOT],
+                'selectionBasis':'comments_ancestor','scrollEventDispatched':False,
+                'selectedBefore':{'scrollTop':0,'scrollHeight':1000,'clientHeight':400},
+                'selectedAfter':{'scrollTop':600,'scrollHeight':1000,'clientHeight':400},
+                'candidates':[{'eligible':True,'scopeVerified':True,'relation':'comments_ancestor'}]}}
+        second=copy.deepcopy(first);second['results'].append(copy.deepcopy(row))
+        second['deepCoverage']['documentObservation']['observedAt']=20000
+        cursor=second['deepCoverage']['rootScrollProgress'];cursor.update(state='ready',stalledRounds=0,
+            pendingIntent=None,documentObservedRootIds=[ROOT,older],lastObservation={
+                'state':'known_root_ids_restored','documentTimeOrigin':5000,'observedAt':20000,
+                'attempt':4,'newRootIds':[],'restoredRootIds':[older]})
+        return first,second,older
+
+    def test_same_document_known_parent_rendering_can_resume_without_new_history(self):
+        first,second,older=self.restored_root_pair()
+        result=self.c.invoke([first,second])
+        self.assertTrue(result['repair_verified']);self.assertTrue(result['root_restoration_progress_verified'])
+        self.assertEqual(result['restored_root_ids'],[older]);self.assertEqual(result['new_root_comment_ids'],0)
+        self.assertEqual(result['new_comment_ids'],0);self.assertEqual(result['collection_attempts'],2)
+        self.assertEqual(self.c.sleeps,[10]);self.assertNotIn('fault',self.c.progress())
+        self.assertFalse(self.c.progress()['collection_end']);self.assertTrue(self.c.progress()['awaiting_review'])
+        self.assertEqual(self.p.task(self.c.f.tid)['status'],'pending');self.c.assert_archives()
+
+    def test_incomplete_or_cross_document_restoration_proofs_keep_hold(self):
+        for invalid in ['document','uid','intent','rows','already_seen','geometry','clock','metadata_only']:
+            with self.subTest(invalid=invalid):
+                first,second,older=self.restored_root_pair()
+                if invalid=='document':second['deepCoverage']['documentObservation']['timeOrigin']=15000
+                elif invalid=='uid':second['uid']='9'*24
+                elif invalid=='intent':first['deepCoverage']['rootScrollProgress']['pendingIntent']=None
+                elif invalid=='rows':second['results']=[second['results'][0]]
+                elif invalid=='already_seen':first['deepCoverage']['rootScrollProgress']['pendingIntent']['beforeDocumentObservedRootIds'].append(older)
+                elif invalid=='geometry':first['deepCoverage']['rootScrollProgress']['pendingIntent']['selectedAfter']['scrollTop']=0
+                elif invalid=='clock':second['deepCoverage']['documentObservation']['observedAt']=10100
+                else:second['deepCoverage'].pop('documentObservation')
+                result=self.c.invoke([first,second])
+                self.assertFalse(result['repair_verified']);self.assertEqual(self.c.progress()['fault'],self.c.original_fault)
+                self.assertFalse(self.c.progress()['collection_end'])
+                if invalid!='metadata_only':self.tearDown();self.setUp()
+
     def test_probe_marker_requires_current_formal_attempt_before_driver_action(self):
         marker={'kind':'single_bounded_root_repair_v1','probeId':'b'*64,'noteId':fixture.NOTE,
             'acquisition':1,'maxScrolls':1,'allowScroll':True}

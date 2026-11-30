@@ -122,6 +122,44 @@ class LegacyTerminalTests(unittest.TestCase):
         self.assertEqual(result["observedRootIds"], [OTHER])
         self.assertEqual(result["observedCommentIds"], [OTHER])
 
+    def restored_known_root(self):
+        old = {"observedRootIds": [NOTE, OTHER], "observedCommentIds": [NOTE, OTHER],
+               "rootPaginationState": "stalled", "threads": {},
+               "rootScrollProgress": {"noteId": NOTE, "attempts": 4, "stalledRounds": 2,
+                   "documentTimeOrigin": 5000, "documentObservedRootIds": [NOTE],
+                   "pendingIntent": {"state": "scroll_submitted", "attempt": 4,
+                       "documentTimeOrigin": 5000, "beforeDocumentObservedRootIds": [NOTE]}}}
+        cursor = {"noteId": NOTE, "attempts": 4, "stalledRounds": 0,
+                  "documentTimeOrigin": 5000, "documentObservedRootIds": [NOTE, OTHER],
+                  "lastObservation": {"state": "known_root_ids_restored", "attempt": 4,
+                      "documentTimeOrigin": 5000, "restoredRootIds": [OTHER]}}
+        snap = {"note_id": NOTE, "data": [{"commentId": OTHER, "text": "A known parent"}],
+                "coverage": {"rootPaginationState": "pending", "threads": [],
+                    "documentObservation": {"timeOrigin": 5000}, "rootScrollProgress": cursor}}
+        return old, snap
+
+    def test_same_document_restoration_reset_survives_merge_without_new_coverage(self):
+        old, snap = self.restored_known_root(); saved = copy.deepcopy(old)
+        result = browser.merge_browser_progress(old, snap, str(self.source(snap["coverage"])))
+        self.assertEqual(result["rootScrollProgress"]["stalledRounds"], 0)
+        self.assertEqual(result["rootScrollProgress"]["documentObservedRootIds"], [NOTE, OTHER])
+        self.assertEqual(result["observedRootIds"], [NOTE, OTHER])
+        self.assertEqual(result["rootPaginationState"], "pending")
+        self.assertEqual(old, saved)
+
+    def test_unbound_or_repeated_restoration_cannot_reset_merge_stall(self):
+        for case in ("changed_document", "already_seen", "no_pending", "unrendered", "reply_only", "unknown_id"):
+            with self.subTest(case=case):
+                old, snap = self.restored_known_root(); cursor = snap["coverage"]["rootScrollProgress"]
+                if case == "changed_document": snap["coverage"]["documentObservation"]["timeOrigin"] = 6000
+                if case == "already_seen": old["rootScrollProgress"]["documentObservedRootIds"].append(OTHER)
+                if case == "no_pending": old["rootScrollProgress"].pop("pendingIntent")
+                if case == "unrendered": snap["data"] = []
+                if case == "reply_only": snap["data"][0]["is_reply"] = True
+                if case == "unknown_id": cursor["lastObservation"]["restoredRootIds"] = ["c" * 24]
+                result = browser.merge_browser_progress(old, snap, str(self.source(snap["coverage"])))
+                self.assertEqual(result["rootScrollProgress"], old["rootScrollProgress"])
+
     def stalled_empty_history(self):
         return {"rootPaginationState": "pending", "status": "pending", "threads": {},
                 "observedRootIds": [], "observedCommentIds": [], "expectedRootIds": [],

@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -706,10 +707,28 @@ def merge_browser_progress(previous, snapshot, snapshot_file):
                            not ids and not known_rows and not threads and not any(uncertain_rows.values()) and
                            not progress.get("expectedRootIds") and not coverage.get("expectedRootIds") and
                            not snapshot.get("data"))
+        pending = old_scroll.get("pendingIntent") or {}
+        restored = incoming_scroll.get("lastObservation") or {}
+        epoch = old_scroll.get("documentTimeOrigin")
+        old_doc_ids = set(old_scroll.get("documentObservedRootIds", []))
+        restored_ids = set(restored.get("restoredRootIds", []))
+        rendered_ids = {row.get("commentId") for row in snapshot.get("data", [])
+                        if not row.get("is_reply") and not row.get("parentCommentId")}
+        known_restoration = (type(epoch) in (int, float) and math.isfinite(epoch) and epoch > 0 and
+            all(value == epoch for value in (pending.get("documentTimeOrigin"),
+                incoming_scroll.get("documentTimeOrigin"), restored.get("documentTimeOrigin"),
+                coverage.get("documentObservation", {}).get("timeOrigin"))) and
+            pending.get("state") == "scroll_submitted" and
+            pending.get("attempt") == restored.get("attempt") == incoming_scroll.get("attempts") and
+            restored.get("state") == "known_root_ids_restored" and bool(restored_ids) and
+            set(pending.get("beforeDocumentObservedRootIds", [])) == old_doc_ids and
+            not (restored_ids & old_doc_ids) and
+            restored_ids <= (rendered_ids & set(progress.get("observedRootIds", []))) and
+            (old_doc_ids | restored_ids) <= set(incoming_scroll.get("documentObservedRootIds", [])))
         older = incoming_scroll.get("attempts", 0) < old_scroll.get("attempts", 0)
         unsupported_reset = (incoming_scroll.get("attempts", 0) == old_scroll.get("attempts", 0) and
                              incoming_scroll.get("stalledRounds", 0) < old_scroll.get("stalledRounds", 0) and
-                             not ((new_roots and not claimed_empty_end) or coverage.get("explicitEnd") is True or known_root_end or known_empty_end))
+                             not ((new_roots and not claimed_empty_end) or coverage.get("explicitEnd") is True or known_root_end or known_empty_end or known_restoration))
         if older or unsupported_reset:
             if not (old_complete and not prior_end):
                 root_state = progress.get("rootPaginationState", root_state)
