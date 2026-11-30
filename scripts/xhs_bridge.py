@@ -2223,8 +2223,12 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                                       check=lambda:assert_web_project_access(project,b['account_uid'])) as keys:
                         if task['payload']['stage'] in {'images','video'}:
                             from xhs_bridge_media import collect_inventory
-                            r=collect_inventory(db,name,task,driver)
-                            b=load_binding(project,name)
+                            try:
+                                r=collect_inventory(db,name,task,driver)
+                            finally:
+                                # Media helpers persist their own verified navigation,
+                                # including when a local media gap interrupts capture.
+                                b=load_binding(project,name)
                         else:
                             try:
                                 if background_visibility_candidate(task,b):

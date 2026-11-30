@@ -1,5 +1,6 @@
 """Blank or unverified carousel state must not recycle a previous image capture."""
 from contextlib import nullcontext
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -86,5 +87,68 @@ class MediaReadinessTests(unittest.TestCase):
         task=self.p.task(self.tid);self.assertEqual(task['status'],'pending')
         self.assertEqual(task['payload']['bridge']['fault']['code'],'MEDIA_EMPTY_OR_UNLOADED')
         self.assertTrue(task['payload']['bridge']['fault']['hold'])
+
+    def run_media_then_body(self, media_error=None, reload_error=None):
+        source=self.root/'next-body.json';source.write_text(json.dumps({'url':URL}))
+        manifest=self.root/'next-manifest.json'
+        manifest.write_text(json.dumps({'units':[{'stage':'body','target':'d'*24,'next':'read','sources':[str(source)]}]}))
+        body_id=native.import_manifest(self.p,manifest)['task_ids'][0]
+        persisted=copy.deepcopy(self.binding)
+        persisted['tabs']['detail']['last_url']='https://www.xiaohongshu.com/explore/'+'e'*24
+        fresh_url='https://www.xiaohongshu.com/explore/'+'f'*24
+        loads=[];seen=[]
+        def load(*args):
+            loads.append(True)
+            if len(loads)>1 and reload_error:raise reload_error
+            return copy.deepcopy(persisted)
+        def collect_media(*args):
+            persisted['tabs']['detail']['last_url']=fresh_url
+            if media_error:raise media_error
+            payload=self.p.task(self.tid)['payload']
+            payload.setdefault('bridge',{})['awaiting_review']=True
+            self.p.db.execute('UPDATE tasks SET payload=? WHERE id=?',(rounds.packed(payload),self.tid));self.p.db.commit()
+            return {'captured':True}
+        def collect_body(db,b,driver,task,**kwargs):
+            seen.append(b['tabs']['detail']['last_url'])
+            if seen[-1]!=fresh_url:raise bridge.BridgeError('UNEXPECTED_TARGET_CHANGE')
+            return {'body_read':True}
+        with patch.object(bridge,'load_binding',side_effect=load), \
+             patch.object(bridge,'Driver',return_value=FakeMediaDriver([])), \
+             patch.object(bridge,'lease',return_value=nullcontext([])), \
+             patch.object(bridge,'assert_web_project_access'), \
+             patch.object(media,'collect_inventory',side_effect=collect_media), \
+             patch.object(bridge,'collect_one',side_effect=collect_body), \
+             patch.object(bridge,'save_binding') as save, \
+             patch.object(bridge.time,'sleep'):
+            result=bridge.work(self.p.path,'test',units=2,max_seconds=20,interval=3,task_ids=[self.tid,body_id])
+        return result,seen,save,body_id,loads
+
+    def test_local_media_failure_refreshes_target_before_next_text_task(self):
+        result,seen,save,_,loads=self.run_media_then_body(bridge.BridgeError('MEDIA_CONTAINER_UNAVAILABLE'))
+        self.assertEqual(result['processed_units'],2)
+        self.assertEqual(seen,['https://www.xiaohongshu.com/explore/'+'f'*24])
+        self.assertGreaterEqual(len(loads),2)
+        self.assertEqual(self.p.task(self.tid)['payload']['bridge']['fault']['code'],'MEDIA_CONTAINER_UNAVAILABLE')
+        self.assertEqual(save.call_args.args[2]['tabs']['detail']['last_url'],seen[0])
+
+    def test_successful_media_still_refreshes_target_before_next_text_task(self):
+        result,seen,_,_,_=self.run_media_then_body()
+        self.assertEqual(result['processed_units'],2)
+        self.assertEqual(seen,['https://www.xiaohongshu.com/explore/'+'f'*24])
+
+    def test_account_stop_during_media_does_not_continue_to_text(self):
+        result,seen,save,body_id,loads=self.run_media_then_body(bridge.legacy.StopRun('Synthetic current access stop'))
+        self.assertEqual((result['event'],result['reason']),('blocked','SHARED_STOP'))
+        self.assertEqual(result['processed_units'],0)
+        self.assertEqual(seen,[]);save.assert_not_called()
+        self.assertEqual(self.p.task(body_id)['status'],'pending')
+        self.assertGreaterEqual(len(loads),2)
+
+    def test_failed_binding_reload_does_not_reuse_stale_target(self):
+        result,seen,save,body_id,_=self.run_media_then_body(
+            bridge.BridgeError('MEDIA_CONTAINER_UNAVAILABLE'),bridge.BridgeError('BINDING_NOT_FOUND'))
+        self.assertEqual((result['event'],result['reason']),('blocked','BINDING_NOT_FOUND'))
+        self.assertEqual(seen,[]);save.assert_not_called()
+        self.assertEqual(self.p.task(body_id)['status'],'pending')
 
 if __name__=='__main__':unittest.main()
