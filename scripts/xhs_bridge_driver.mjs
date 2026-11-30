@@ -1040,7 +1040,29 @@ export function advanceDom(opts) {
   let anchorRestored=false;
   if(opts.anchor && /^[a-f0-9]{24}$/.test(opts.anchor)) {
     const link=[...scope.querySelectorAll('a[href]')].find(a=>a.href?.split('?')[0].endsWith('/'+opts.anchor));
-    if(link && typeof link.scrollIntoView==='function'){link.scrollIntoView({block:'end',behavior:'instant'});anchorRestored=true;}
+    // A note may expose a zero-size routing link before its visible cover.
+    // Restore the rendered card and verify its actual scrollport intersection;
+    // submitting scrollIntoView alone does not prove that anything moved.
+    const target=link?.closest?.('.note-item') || link;
+    const renderedRect=node=>{
+      if(!node || node.isConnected===false || !node.getClientRects?.().length)return null;
+      const rect=node.getBoundingClientRect?.(),style=getComputedStyle(node);
+      return rect && [rect.top,rect.left,rect.right,rect.bottom,rect.width,rect.height].every(Number.isFinite) &&
+        rect.width>0 && rect.height>0 && style.display!=='none' &&
+        !['hidden','collapse'].includes(style.visibility) && Number(style.opacity || 1)!==0 ? rect : null;
+    };
+    if(renderedRect(target) && typeof target.scrollIntoView==='function') {
+      target.scrollIntoView({block:'end',behavior:'instant'});
+      const access=GUARD(opts);if(access.error)return access;
+      const rect=renderedRect(target),box=scroller===document.scrollingElement ?
+        {top:0,left:0,right:window.innerWidth,bottom:window.innerHeight} : scroller.getBoundingClientRect?.();
+      const top=box && box.top+(scroller===document.scrollingElement?0:(scroller.clientTop || 0));
+      const left=box && box.left+(scroller===document.scrollingElement?0:(scroller.clientLeft || 0));
+      const right=box && (scroller===document.scrollingElement?box.right:left+scroller.clientWidth);
+      const bottom=box && (scroller===document.scrollingElement?box.bottom:top+scroller.clientHeight);
+      anchorRestored=!!(rect && [top,left,right,bottom].every(Number.isFinite) && right>left && bottom>top &&
+        rect.bottom>top && rect.top<bottom && rect.right>left && rect.left<right);
+    }
   }
   if(!anchorRestored && Number.isFinite(opts.resumeTop) && opts.resumeTop>=0)
     scroller.scrollTo({top:opts.resumeTop,behavior:'instant'});
@@ -1311,7 +1333,7 @@ async function main(cfg) {
     }
     if (cfg.action==='capture') return await evaluateOnce(`(${domSource(inspectDom)})(${JSON.stringify(args)})`);
     if (cfg.action==='advance') {
-      const source=domSource(advanceDom).replace('GUARD(opts)',`(${domSource(inspectDom)})({...opts,guardOnly:true})`);
+      const source=domSource(advanceDom).replaceAll('GUARD(opts)',()=>`(${domSource(inspectDom)})({...opts,guardOnly:true})`);
       return await evaluateOnce(`(${source})(${JSON.stringify({...args,sort:cfg.sort,resumeTop:cfg.resumeTop,anchor:cfg.anchor,dismissFilters:cfg.dismissFilters})})`);
     }
     publicUrl(cfg.url);

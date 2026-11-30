@@ -19,3 +19,33 @@ roots=[];assert.equal(advanceDom({stage:'search'}).error,'CONTENT_LOADING');
 roots=[regular];globalThis.GUARD=()=>({error:'ACCOUNT_MISMATCH'});const before=regular.scrollTop;
 assert.equal(advanceDom({stage:'search'}).error,'ACCOUNT_MISMATCH');assert.equal(regular.scrollTop,before);
 console.log('PASS visible result roots, loading guard, real scroll container, resume position and account guard');
+
+// A routing link can exist without restoring a visible note in the scrollport.
+function anchorFixture({card=true,noOp=false,hidden=false,documentScroll=false}={}) {
+  let anchorCalls=0,numericCalls=0;
+  const scroll=el(2400,500,'auto');scroll.clientWidth=700;
+  scroll.getBoundingClientRect=()=>({top:0,left:0,right:700,bottom:500,width:700,height:500});
+  const originalScrollTo=scroll.scrollTo;scroll.scrollTo=function(args){numericCalls++;originalScrollTo.call(this,args);};
+  const scope=el(600,400,'visible',documentScroll?null:scroll);
+  const target={isConnected:true,style:{display:hidden?'none':'block'},
+    getClientRects(){return [{}];},
+    getBoundingClientRect(){const top=1700-scroll.scrollTop;return {top,left:20,right:320,bottom:top+200,width:300,height:200};},
+    scrollIntoView(){anchorCalls++;if(!noOp)scroll.scrollTop=1400;}};
+  const link={href:'https://www.xiaohongshu.com/explore/'+'a'.repeat(24),
+    closest:()=>card?target:null,getClientRects:()=>[],scrollIntoView(){throw new Error('EMPTY_LINK_SCROLLED');}};
+  scope.querySelectorAll=selector=>selector==='a[href]'?[link]:[];roots=[scope];
+  document.scrollingElement=documentScroll?scroll:el(500,500,'visible');
+  globalThis.window={innerWidth:700,innerHeight:500};
+  getComputedStyle=e=>({overflowY:e.overflow,display:e.style?.display || 'block',visibility:'visible',opacity:'1'});
+  GUARD=()=>({});
+  return {scroll,run(){return advanceDom({stage:'author',anchor:'a'.repeat(24),resumeTop:900});},
+    calls:()=>({anchorCalls,numericCalls})};
+}
+let a=anchorFixture();let out=a.run();assert.equal(out.anchorRestored,true);assert.equal(out.after,1400);assert.deepEqual(a.calls(),{anchorCalls:1,numericCalls:0});
+a=anchorFixture({card:false});out=a.run();assert.equal(out.anchorRestored,false);assert.equal(out.after,900);assert.deepEqual(a.calls(),{anchorCalls:0,numericCalls:1});
+a=anchorFixture({noOp:true});out=a.run();assert.equal(out.anchorRestored,false);assert.equal(out.after,900);assert.deepEqual(a.calls(),{anchorCalls:1,numericCalls:1});
+a=anchorFixture({hidden:true});out=a.run();assert.equal(out.anchorRestored,false);assert.equal(out.after,900);assert.deepEqual(a.calls(),{anchorCalls:0,numericCalls:1});
+a=anchorFixture({documentScroll:true});out=a.run();assert.equal(out.anchorRestored,true);assert.equal(out.after,1400);
+a=anchorFixture({noOp:true});let guardCalls=0;GUARD=()=>++guardCalls===1?{}:{error:'TARGET_MISMATCH'};
+out=a.run();assert.equal(out.error,'TARGET_MISMATCH');assert.equal(a.scroll.scrollTop,0);assert.deepEqual(a.calls(),{anchorCalls:1,numericCalls:0});
+console.log('PASS: six rendered-card anchor, empty-link, no-op, hidden, document-scroll and changed-target cases');

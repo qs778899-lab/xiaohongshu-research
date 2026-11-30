@@ -153,4 +153,13 @@ for(const options of [{},{wrongAt:2},{missingAt:2},{errorAt:1,guardError:'ACCESS
  const v=await invoke('profile_header',{cfg:{profileId:'c'.repeat(24),expectedPath:'/explore/'+note}});
  assert.equal(v.error.message,'PROFILE_TARGET_REQUIRED');assert.equal(v.calls.length,1);checks++;
 }
+// The actual dispatcher must inline both the initial and post-anchor guards.
+{
+ const v=await invoke('advance',{cfg:{stage:'author',anchor:'a'.repeat(24),resumeTop:900}});
+ assert.equal(v.error,undefined);assert.equal(v.calls.length,2);
+ const code=v.calls[1].params.code;
+ assert.ok(!code.includes('GUARD(opts)'),'no unresolved guard after serialization');
+ assert.equal((code.match(/function inspectDom\(/g) || []).length,2,'both interaction guards are serialized');
+ new vm.Script(code);checks++;
+}
 console.log(`PASS: bound DOM exec checks, including author diagnostics: ${checks}`);
