@@ -103,5 +103,16 @@ for(const opt of [{url:'https://www.xiaohongshu.com/search_result/?keyword=other
   await executeUserAction(async(action,p)=>{
     assert.equal(p.windowMode,'background');return {page:cfg.page,data:{uid:account,url:cfg.url}};
   },{...cfg,backgroundText:true});checks++;
+  for(const action of ['capture','advance','select_users','select_notes','state']) {
+    await executeUserAction(async(kind,p)=>{
+      assert.equal(p.windowMode,'foreground');return {page:cfg.page,data:{uid:account,url:cfg.url}};
+    },{...cfg,action,backgroundText:true,windowMode:'foreground',ownedWindowMode:true});checks++;
+  }
+  for(const mode of ['foreground','other']) {
+    let submitted=false;
+    await assert.rejects(()=>executeUserAction(async()=>{submitted=true;},
+      {...cfg,backgroundText:true,windowMode:mode}),/OWNED_FOREGROUND_AUTHORIZATION_REQUIRED/);
+    assert.equal(submitted,false);checks++;
+  }
 }
 console.log(`user search: ${checks} checks passed`);
