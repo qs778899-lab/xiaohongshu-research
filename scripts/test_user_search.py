@@ -22,6 +22,7 @@ class UserSearch(unittest.TestCase):
             'extension_version':'1.0.27','profile_guard_key':'a'*64,
             'tabs':{'search':{'owned':True,'page':'A'*32,'session':'xhs-synthetic-search'}}}
         bridge.save_binding(self.project,'test',self.b);self.calls=[];self.sleeps=[];self.mode='全部';self.captures=0
+        self.prepares=[];self.background_flags=[]
         self.stack=ExitStack()
         @contextmanager
         def lease(*args):yield ['synthetic']
@@ -30,7 +31,9 @@ class UserSearch(unittest.TestCase):
             with make_lease() as keys:yield keys
         self.stack.enter_context(patch.object(bridge,'lease',lease))
         self.stack.enter_context(patch.object(users,'browser_turn',turn))
-        self.stack.enter_context(patch.object(bridge,'prepare_target',lambda *args,**kw:(self.url,'search',{})))
+        def prepare(*args,**kw):
+            self.prepares.append(kw);return self.url,'search',{}
+        self.stack.enter_context(patch.object(bridge,'prepare_target',prepare))
         self.stack.enter_context(patch.object(bridge,'verify_tab',lambda *args:{'page':'A'*32,'url':self.url}))
 
     def tearDown(self):self.stack.close();self.f.tearDown()
@@ -43,7 +46,7 @@ class UserSearch(unittest.TestCase):
             def call(self,action,*args):
                 outer.assertEqual(action,'identity');return {'uid':identity_uid,'url':outer.url}
         def node(runtime,cfg):
-            kind=cfg['action'];outer.calls.append(kind)
+            kind=cfg['action'];outer.calls.append(kind);outer.background_flags.append(cfg['backgroundText'])
             if kind==error:raise bridge.BridgeError('USER_SEARCH_OUTCOME_UNKNOWN')
             result={'page':'A'*32,'uid':fixture.UID,'url':outer.url,'targetVerified':True}
             if kind=='select_users':outer.mode='用户'
@@ -106,6 +109,19 @@ class UserSearch(unittest.TestCase):
         for count in [0,21,True]:
             with self.assertRaisesRegex(bridge.BridgeError,'PAGES_REQUIRED'):self.invoke(count)
         self.assertEqual(self.calls,[])
+
+    def test_explicit_background_binding_covers_preparation_and_all_actions(self):
+        bridge.save_binding(self.project,'test',{**self.b,'background_text_collection':True})
+        before=copy.deepcopy(self.db.task(self.tid));result=self.invoke(end=True)
+        self.assertEqual(self.prepares,[{'text_only':True}])
+        self.assertTrue(all(self.background_flags));self.assertEqual(self.db.task(self.tid),before)
+        intent=json.loads(Path(result['intent']['file']).read_text())
+        self.assertTrue(intent['background_text']);self.assertFalse(result['semantic_reviewed'])
+
+    def test_string_opt_in_keeps_foreground_protection(self):
+        bridge.save_binding(self.project,'test',{**self.b,'background_text_collection':'true'})
+        self.invoke(end=True)
+        self.assertEqual(self.prepares,[{'text_only':False}]);self.assertFalse(any(self.background_flags))
 
 
 if __name__=='__main__':unittest.main()

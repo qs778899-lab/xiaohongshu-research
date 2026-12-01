@@ -47,14 +47,17 @@ def collect(project,name,task_id,intent,pages=3,*,driver_factory=bridge.Driver,n
                     # Prepare the known query as ordinary notes, then use its
                     # visible user channel. Never treat users as a note sort.
                     payload['sort']='general'
-                    url,role,args=bridge.prepare_target(db,binding,driver,task,text_only=False)
+                    background=bridge.background_text_allowed(binding,'search')
+                    url,role,args=bridge.prepare_target(db,binding,driver,task,text_only=background)
                     require(role=='search','USER_SEARCH_ROLE_REQUIRED')
                     cfg={'url':url,'query':payload['target'],'uid':binding['account_uid'],
                         'contextId':binding['context_id'],'extensionVersion':bridge.effective_extension_version(binding),
-                        'page':binding['tabs'][role]['page'],'session':binding['tabs'][role]['session']}
+                        'page':binding['tabs'][role]['page'],'session':binding['tabs'][role]['session'],
+                        'backgroundText':background}
                     ref=archive(base.with_suffix('.intent.json'),{'kind':'rendered_user_search_intent_v1',
                         'at':xp.legacy.now(),'binding':name,'query_task':task_id,'query':cfg['query'],
-                        'page':cfg['page'],'uid':cfg['uid'],'pages':pages,'maximum_user_selection_clicks':1,
+                        'page':cfg['page'],'uid':cfg['uid'],'pages':pages,'background_text':background,
+                        'maximum_user_selection_clicks':1,
                         'task_cursor_and_completion_unchanged':True,
                         'source_hashes':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in
                                          (Path(__file__),Path(__file__).with_suffix('.mjs'))}})

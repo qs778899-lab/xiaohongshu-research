@@ -9,7 +9,7 @@ let checks=0;
 function fixture(count=2,options={}) {
   const state={mode:options.mode||'用户',pending:null,clicks:[],scrolls:0};
   const element=(text='',extra={})=>({innerText:text,parentElement:null,
-    getClientRects:()=>[{}],style:{},...extra});
+    getClientRects:()=>[{}],getBoundingClientRect:()=>({width:300,height:50}),style:{},...extra});
   const channels=['全部','图文','视频','用户'].map(label=>element(label,{
     classList:{contains:()=>state.mode===label},click:()=>{state.clicks.push(label);state.pending=label;}}));
   const root=element(),scope=element();root.parentElement=null;scope.parentElement=root;
@@ -21,6 +21,7 @@ function fixture(count=2,options={}) {
       querySelectorAll:()=>links});
     if(options.ambiguous&&i===0)links.push(element('Other',{href:'https://www.xiaohongshu.com/user/profile/'+'f'.repeat(24)}));
     if(options.hidden&&i===0)row.style={display:'none'};
+    if(options.zeroSize&&i===0)row.getBoundingClientRect=()=>({width:0,height:50});
     return row;
   });
   const end=element('- THE END -',{parentElement:root,...(options.hiddenEnd?{style:{display:'none'}}:{})});
@@ -28,11 +29,11 @@ function fixture(count=2,options={}) {
   const scroll=element('',{scrollTop:0,scrollHeight:4000,clientHeight:600,
     contains:e=>rows.includes(e),scrollTo(x,y){state.scrolls++;this.scrollTop=Math.min(y,3400);}});
   const me=element('我',{href:'https://www.xiaohongshu.com/user/profile/'+account});
-  const document={hidden:options.documentHidden||false,scrollingElement:scroll,
+  const document={hidden:options.documentHidden||false,visibilityState:options.documentHidden?'hidden':'visible',scrollingElement:scroll,
     querySelectorAll:s=>s==='.search-layout__top .channel'?channels:s==='.user-list-item'?rows:
       s==='a[href*="/user/profile/"]'?[me]:[]};
   Object.defineProperty(document,'body',{get(){throw new Error('UNSCOPED_PAGE_TEXT_READ');}});
-  const context={document,location:{href:options.url||cfg.url},URL,
+  const context={document,window:{innerWidth:options.zeroViewport?0:800,innerHeight:600},location:{href:options.url||cfg.url},URL,
     getComputedStyle:e=>({display:'block',visibility:'visible',opacity:'1',overflowY:'visible',...e.style})};
   const run=action=>vm.runInNewContext(`(${renderedUsersDom.toString()})(${JSON.stringify({action})})`,context);
   return {state,rows,scroll,context,run,commit:()=>{state.mode=state.pending;state.pending=null;}};
@@ -73,6 +74,25 @@ for(const option of [{documentHidden:true},{url:'https://www.xiaohongshu.com/sea
   assert.equal(r.uid,account);assert.equal(r.users.length,2);checks++;
 }
 {
+  const f=fixture(2,{documentHidden:true});
+  const r=vm.runInNewContext(userExpression({...cfg,backgroundText:true}),f.context);
+  assert.equal(r.users.length,2);assert.equal(r.visibleBefore,false);assert.equal(r.visibleAfter,false);
+  assert.equal(r.documentVisibilityState,'hidden');assert.equal(r.backgroundText,true);checks++;
+  const denied=vm.runInNewContext(userExpression({...cfg,backgroundText:'true'}),f.context);
+  assert.equal(denied.error,'TARGET_NOT_VISIBLE');checks++;
+}
+for(const opt of [{url:'https://www.xiaohongshu.com/search_result/?keyword=other'},
+                  {url:'https://www.xiaohongshu.com/website-login/captcha'},{zeroViewport:true}]) {
+  const f=fixture(2,{documentHidden:true,...opt});
+  assert.ok(vm.runInNewContext(userExpression({...cfg,backgroundText:true}),f.context).error);
+  assert.equal(f.state.clicks.length,0);checks++;
+}
+{
+  const f=fixture(2,{documentHidden:true,zeroSize:true});
+  const r=vm.runInNewContext(userExpression({...cfg,backgroundText:true}),f.context);
+  assert.equal(r.users.length,1,'Background text cannot read a zero-sized row');checks++;
+}
+{
   let calls=0;
   const send=async(action,p)=>{calls++;assert.equal(action,'exec');assert.equal(p.page,cfg.page);
     assert.equal(p.contextId,cfg.contextId);assert.equal(p.windowMode,'foreground');
@@ -80,5 +100,8 @@ for(const option of [{documentHidden:true},{url:'https://www.xiaohongshu.com/sea
   assert.equal((await executeUserAction(send,cfg)).targetVerified,true);assert.equal(calls,1);checks++;
   await assert.rejects(()=>executeUserAction(async()=>({page:'B'.repeat(32),data:{uid:account}}),cfg),/EXEC_TARGET_MISMATCH/);checks++;
   await assert.rejects(()=>executeUserAction(async()=>({page:cfg.page,data:{uid:'2'.repeat(24)}}),cfg),/ACCOUNT_MISMATCH/);checks++;
+  await executeUserAction(async(action,p)=>{
+    assert.equal(p.windowMode,'background');return {page:cfg.page,data:{uid:account,url:cfg.url}};
+  },{...cfg,backgroundText:true});checks++;
 }
 console.log(`user search: ${checks} checks passed`);

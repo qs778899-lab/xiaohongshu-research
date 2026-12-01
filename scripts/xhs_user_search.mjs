@@ -5,9 +5,13 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {inspectDom,publicUrl,requirePinnedProfile} from './xhs_bridge_driver.mjs';
 import {connectorStatus} from './xhs_connector_health.mjs';
 
-export function renderedUsersDom({action}) {
+export function renderedUsersDom({action,backgroundText=false}) {
+  if(backgroundText===true&&(!Number.isFinite(window.innerWidth)||window.innerWidth<=0||
+      !Number.isFinite(window.innerHeight)||window.innerHeight<=0))return {error:'USER_SEARCH_LAYOUT_UNSETTLED'};
   const laidOut=e=>{
     if(!e?.getClientRects?.().length)return false;
+    const r=e.getBoundingClientRect?.();
+    if(!r||!Number.isFinite(r.width)||r.width<=0||!Number.isFinite(r.height)||r.height<=0)return false;
     for(let p=e;p;p=p.parentElement) {
       const s=getComputedStyle(p);
       if(s.display==='none'||['hidden','collapse'].includes(s.visibility)||Number(s.opacity||1)===0)return false;
@@ -80,11 +84,12 @@ export function userExpression(cfg) {
     throw new Error('USER_SEARCH_TARGET_REQUIRED');
   const guard={uid:cfg.uid,query:cfg.query,expectedPath:new URL(cfg.url).pathname,guardOnly:true};
   return `(()=>{const c=(${inspectDom.toString()})(${JSON.stringify(guard)});
-    if(c.error)return c;if(c.visible!==true)return {error:'TARGET_NOT_VISIBLE'};
-    const data=(${renderedUsersDom.toString()})(${JSON.stringify({action:cfg.action})});
+    if(c.error)return c;if(${cfg.backgroundText!==true}&&c.visible!==true)return {error:'TARGET_NOT_VISIBLE'};
+    const data=(${renderedUsersDom.toString()})(${JSON.stringify({action:cfg.action,backgroundText:cfg.backgroundText===true})});
     const after=(${inspectDom.toString()})(${JSON.stringify(guard)});
-    if(after.error)return after;if(after.visible!==true)return {error:'TARGET_NOT_VISIBLE'};
-    return {...data,url:after.url,uid:after.uid};})()`;
+    if(after.error)return after;if(${cfg.backgroundText!==true}&&after.visible!==true)return {error:'TARGET_NOT_VISIBLE'};
+    return {...data,url:after.url,uid:after.uid,visibleBefore:c.visible,visibleAfter:after.visible,
+      backgroundText:${cfg.backgroundText===true},documentVisibilityState:document.visibilityState||null};})()`;
 }
 
 export async function executeUserAction(sendCommandFull,cfg) {
@@ -92,7 +97,8 @@ export async function executeUserAction(sendCommandFull,cfg) {
       !/^[\w-]{1,128}$/.test(cfg.contextId||'')||!/^[a-f0-9]{24}$/.test(cfg.uid||''))
     throw new Error('USER_SEARCH_BINDING_REQUIRED');
   const result=await sendCommandFull('exec',{code:userExpression(cfg),page:cfg.page,
-    contextId:cfg.contextId,session:cfg.session,surface:'adapter',siteSession:'persistent',windowMode:'foreground'});
+    contextId:cfg.contextId,session:cfg.session,surface:'adapter',siteSession:'persistent',
+    windowMode:cfg.backgroundText===true?'background':'foreground'});
   if(result?.page!==cfg.page)throw new Error('EXEC_TARGET_MISMATCH');
   if(result.data?.error)throw new Error(result.data.error);
   if(result.data?.uid!==cfg.uid)throw new Error('ACCOUNT_MISMATCH');
