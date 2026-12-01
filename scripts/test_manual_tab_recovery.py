@@ -395,6 +395,98 @@ class ManualTabTests(unittest.TestCase):
             m.probe_search(bad,'existing')
         self.assertEqual(self.calls,before)
 
+    def test_readiness_continues_hidden_rendered_results_without_navigation(self):
+        inspected,driver,_=self.layout_failure_fixture();root=Path(inspected).parent
+        old={p.name:p.read_bytes() for p in root.iterdir() if p.is_file()};before=list(self.calls)
+        with self.mocks(),patch.object(bridge,'Driver',driver):
+            result=m.finish_search(inspected,check_ready=True)
+            with self.assertRaisesRegex(bridge.BridgeError,'ALREADY_CONTINUED'):
+                m.finish_search(inspected,check_ready=True)
+        self.assertFalse(result['collection_permitted'])
+        self.assertEqual(self.calls[len(before):],['metadata','capture'])
+        for name,data in old.items():self.assertEqual((root/name).read_bytes(),data)
+        self.assertNotIn('reader',json.loads((root/'search-read-continuation.json').read_text()))
+
+    def test_readiness_waits_only_for_local_rendering_and_preserves_observations(self):
+        inspected,base,_=self.layout_failure_fixture();case=self
+        class Driver(base):
+            n=0
+            def call(self,action,*a,**kw):
+                if action=='capture':
+                    self.n+=1
+                    if self.n<3:raise bridge.BridgeError(['CONTENT_LOADING','BACKGROUND_LAYOUT_UNSETTLED'][self.n-1])
+                return super().call(action,*a,**kw)
+        with self.mocks(),patch.object(bridge,'Driver',Driver),patch.object(m.time,'sleep') as sleep:
+            result=m.finish_search(inspected,check_ready=True)
+        self.assertEqual(sleep.call_count,2)
+        self.assertTrue((Path(inspected).parent/'readiness-error-1.json').exists())
+        self.assertFalse(result['collection_permitted'])
+
+    def test_readiness_exhaustion_cannot_be_replayed_via_legacy_mode(self):
+        inspected,base,observation=self.layout_failure_fixture()
+        class Driver(base):
+            def call(self,action,*a,**kw):
+                if action=='capture':raise bridge.BridgeError('CONTENT_LOADING')
+                return super().call(action,*a,**kw)
+        with self.mocks(),patch.object(bridge,'Driver',Driver),patch.object(m.time,'sleep'):
+            with self.assertRaisesRegex(bridge.BridgeError,'CONTENT_LOADING'):m.finish_search(inspected,check_ready=True)
+            with self.assertRaisesRegex(bridge.BridgeError,'ALREADY_CONTINUED'):m.finish_search(inspected,observation)
+        self.assertEqual(len(list(Path(inspected).parent.glob('readiness-error-*.json'))),3)
+        self.assertFalse((Path(inspected).parent/'search-probe.json').exists())
+
+    def test_readiness_rejects_changed_failure_history_without_browser_calls(self):
+        inspected,driver,_=self.layout_failure_fixture();root=Path(inspected).parent
+        before=list(self.calls)
+        for code in ['ACCESS_STOP','COMMAND_OUTCOME_UNKNOWN','MANUAL_QUERY_CHANGED']:
+            (root/'search-failure.json').write_text(json.dumps({'error':code}))
+            with self.mocks(),patch.object(bridge,'Driver',driver),self.assertRaises(bridge.BridgeError):
+                m.finish_search(inspected,check_ready=True)
+        self.assertEqual(self.calls,before)
+
+    def test_readiness_rejects_changed_parent_pause_and_stop(self):
+        inspected,driver,_=self.layout_failure_fixture();before=list(self.calls)
+        self.parent['account_uid']='9'*24
+        with self.mocks(),patch.object(bridge,'Driver',driver),self.assertRaisesRegex(bridge.BridgeError,'PARENT_CHANGED'):
+            m.finish_search(inspected,check_ready=True)
+        self.parent['account_uid']=self.uid
+        (self.p/'bridge/PAUSE').write_text('pause')
+        with self.mocks(),self.assertRaisesRegex(bridge.BridgeError,'USER_PAUSED'):m.finish_search(inspected,check_ready=True)
+        (self.p/'bridge/PAUSE').unlink();self.stops['k']['sha256']='0'*64
+        with self.mocks(),self.assertRaisesRegex(bridge.BridgeError,'STOP_CHANGED'):m.finish_search(inspected,check_ready=True)
+        self.assertEqual(self.calls,before)
+
+    def test_readiness_does_not_retry_unknown_access_or_empty_result(self):
+        for failure in ['COMMAND_OUTCOME_UNKNOWN','ACCESS_STOP','ACCOUNT_MISMATCH','empty','login','wrong_uid','wrong_url']:
+            with self.subTest(failure=failure):
+                # Each case has its own synthetic original preparation.
+                temp=ManualTabTests('runTest');temp.setUp()
+                try:
+                    inspected,base,_=temp.layout_failure_fixture();before=list(temp.calls)
+                    class Driver(base):
+                        def call(self,action,*a,**kw):
+                            if action=='capture':
+                                if failure in ['empty','login','wrong_uid','wrong_url']:
+                                    value=super().call(action,*a,**kw)
+                                    if failure=='empty':value['cards']=[]
+                                    elif failure=='login':value['loginWall']=True
+                                    elif failure=='wrong_uid':value['uid']='9'*24
+                                    else:value['url']=value['url'].replace('test','other')
+                                    return value
+                                raise bridge.BridgeError(failure)
+                            return super().call(action,*a,**kw)
+                    with temp.mocks(),patch.object(bridge,'Driver',Driver),patch.object(m.time,'sleep') as sleep:
+                        with self.assertRaises(bridge.BridgeError):m.finish_search(inspected,check_ready=True)
+                    self.assertEqual(sleep.call_count,0)
+                    self.assertFalse((Path(inspected).parent/'search-probe.json').exists())
+                finally:temp.doCleanups()
+
+    def test_readiness_changed_target_never_reads_content(self):
+        inspected,driver,_=self.layout_failure_fixture();driver.url='https://www.xiaohongshu.com/search_result?keyword=other'
+        before=list(self.calls)
+        with self.mocks(),patch.object(bridge,'Driver',driver),self.assertRaisesRegex(bridge.BridgeError,'PAGE_CHANGED'):
+            m.finish_search(inspected,check_ready=True)
+        self.assertEqual(self.calls[len(before):],['metadata'])
+
     def test_captcha_is_a_failure_and_not_retryable(self):
         self.error='ACCESS_STOP'
         with self.assertRaises(bridge.BridgeError):self.run_inspect()

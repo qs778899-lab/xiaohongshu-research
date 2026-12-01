@@ -54,6 +54,10 @@ xhs_batch.py --project P work --transport bridge --binding NEW --task-list TASKS
 
 ## 本地错误和接续
 
+搜索导航已成功，且仅因 `CONTENT_LOADING` 或 `BACKGROUND_LAYOUT_UNSETTLED` 留下失败时，优先执行 `finish-search --inspection 原inspection.json --check-ready`。它核对原始身份、用户授权、标签、查询、父绑定和未变化的 STOP，最多对同一页面读取三次，间隔两秒；不导航、重载或请求前台焦点。已恢复的后台文字结果可直接形成新的搜索观察，不再要求用户先口头确认结果已显示。仍须打开真实卡片中的正常帖子、由 Codex 实际审读并 attest，才恢复采集。
+
+这个入口与原 `--layout-observation` 共用一次接续记录，失败不能通过换模式、改代码版本或改文件名重放。空卡片、目标或账号变化、访问提示和未知动作结果立即保留缺口；持续加载只记录“未就绪”，不记为零结果或平台末尾。机器检查不生成 Codex 审读回执，不覆盖原失败、任务游标或已读状态。原先带实际窗口观察的接口保持可用。
+
 正常正文也可作为 `probe-search` 的已核验起点，仍只导航到一个既有查询。若导航已成功且精确页面未变，失败仅为 `BACKGROUND_LAYOUT_UNSETTLED` 或 `CONTENT_LOADING`，在 Codex 实际确认同账号搜索结果恢复显示后，可执行 `finish-search --inspection I --layout-observation OBS`。观察须记录 reader、account_uid、url、observed_at、normal_search_visible、no_access_warning、window_restored 和实际摘要。只读取原页一次，不重放导航；原失败、消费记录和全部 STOP 保留。验证码、账号变化及未知导航不适用。
 
 搜索页末尾斜杠、同一 note ID 的 `/search_result/ID` 与 `/explore/ID` 是等价路径；查询、笔记 ID、账号或验证码路径不同不等价。已保存捕获遇这种本地路径误判时，`finish-search` 只读取已导航页面，`finish-note` 仅验证已保存原文；不重放导航，保留原失败记录。
