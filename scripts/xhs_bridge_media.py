@@ -14,7 +14,7 @@ from urllib.parse import urlparse,parse_qsl
 import xhs_bridge as bridge
 import xhs_project as project_module
 
-CAPTURE_REVISION = 'rendered-carousel-v4-activation-prime-stable-identity'
+CAPTURE_REVISION = 'rendered-carousel-v5-stable-visible-preparation'
 
 
 def prepare_media_target(project, binding, driver, task):
@@ -44,7 +44,10 @@ def prepare_carousel_view(driver, binding, expected):
     slot=binding['tabs']['detail']
     before=bridge.verify_tab(driver,binding,'detail')
     started=bridge.legacy.now()
-    if slot.get('owned') is True:
+    if slot.get('owned') is True and before.get('visible') is True:
+        action='verify_visible_owned_tab'
+        response={'page':slot['page'],'visible_before':True,'windowFocusRequested':False,'selectionSubmitted':False}
+    elif slot.get('owned') is True:
         response=driver.call('activate',binding,'detail')
         if response.get('activated')!=slot['page'] or response.get('windowFocusRequested') is not False:
             raise bridge.BridgeError('MEDIA_ACTIVATION_UNCONFIRMED')
@@ -58,9 +61,9 @@ def prepare_carousel_view(driver, binding, expected):
         raise bridge.BridgeError('MEDIA_ACTIVATION_UNCONFIRMED')
     verified=bridge.verify_tab(driver,binding,'detail')
     if (verified.get('page')!=slot['page'] or bridge.target_path(urlparse(verified.get('url','')).path)!=expected
-        or (action=='verify_visible_user_tab' and verified.get('visible') is not True)):
+        or (action in {'verify_visible_user_tab','verify_visible_owned_tab'} and verified.get('visible') is not True)):
         raise bridge.BridgeError('MEDIA_ACTIVATION_UNCONFIRMED')
-    if action=='verify_visible_user_tab':response['visible_after']=True
+    if action in {'verify_visible_user_tab','verify_visible_owned_tab'}:response['visible_after']=True
     return {'capture_revision':CAPTURE_REVISION,'action':action,'response':response,
             'page':verified['page'],'account_uid':binding['account_uid'],'context_id':binding['context_id'],
             'target_note_id':expected.rsplit('/',1)[-1],'verified_url':verified['url'],
@@ -73,10 +76,22 @@ def confirmed_view_preparation(proof):
     common=proof.get('page') and response.get('windowFocusRequested') is False
     if proof.get('action')=='activate':
         return bool(common and response.get('activated')==proof['page'] and proof.get('activated_at'))
-    return bool(common and proof.get('action')=='verify_visible_user_tab'
+    return bool(common and proof.get('action') in {'verify_visible_user_tab','verify_visible_owned_tab'}
                 and response.get('page')==proof['page'] and response.get('selectionSubmitted') is False
                 and response.get('visible_before') is True and response.get('visible_after') is True
                 and proof.get('preparation_started_at'))
+
+
+def confirm_reading_visibility(project,binding,driver,url):
+    if bridge.authorized_window_mode(binding,'detail')=='foreground':
+        from xhs_reading_visibility import ensure_visible
+        # The observed source URL can have an older public routing token. Keep
+        # the note relation, then guard the exact URL verified during preparation.
+        verified_url=binding['tabs']['detail'].get('last_url','')
+        if bridge.target_path(urlparse(verified_url).path)!=bridge.target_path(urlparse(url).path):
+            raise bridge.BridgeError('UNEXPECTED_TARGET_CHANGE')
+        return ensure_visible(project,binding,driver,'detail',verified_url)
+    return None
 
 
 def stable_asset_identity(url):
@@ -271,6 +286,7 @@ def capture(project, binding, task_id, positions, driver=None, *, continue_local
             cursor_index=state['index'];carousel_count=state['count'];gap_anchor=None
             for position in positions:
                 partial_event(journal,'position_started',position=position,reviewed=False)
+                confirm_reading_visibility(project,b,driver,url)
                 bridge.verify_tab(driver, b, 'detail')
                 state = driver.call('media_state', b, 'detail', expectedPath=expected)
                 if continue_local_empty:
@@ -289,6 +305,7 @@ def capture(project, binding, task_id, positions, driver=None, *, continue_local
                 assert_media_stable(project,note,position,after,after,'pre-warmup')
                 # A compositor may need one capture before it paints decoded media.
                 # Warm up once per requested position; discarded pixels are never evidence read.
+                confirm_reading_visibility(project,b,driver,url)
                 bridge.verify_tab(driver,b,'detail')
                 prime=driver.call('screenshot',b,'detail',expectedPath=expected)
                 screenshot_target(prime,expected)
@@ -314,6 +331,7 @@ def capture(project, binding, task_id, positions, driver=None, *, continue_local
                     gaps.append(gap);partial_event(journal,'position_gap',**gap)
                     cursor_index=position-1;gap_anchor=proof['resources']
                     continue
+                confirm_reading_visibility(project,b,driver,url)
                 bridge.verify_tab(driver,b,'detail')
                 shot = driver.call('screenshot', b, 'detail', expectedPath=expected)
                 screenshot_target(shot,expected)

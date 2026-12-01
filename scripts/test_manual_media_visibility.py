@@ -28,11 +28,12 @@ class VisibleManualTests(unittest.TestCase):
   binding=copy.deepcopy(self.binding);binding['manual_single_tab']=False
   with patch.object(bridge,'verify_tab',return_value=self.meta):
    with self.assertRaises(bridge.BridgeError):media.prepare_carousel_view(self.driver,binding,self.expected)
- def test_owned_flow_still_selects_once(self):
+ def test_visible_owned_flow_does_not_select_an_already_ready_tab(self):
   binding=copy.deepcopy(self.binding);binding['tabs']['detail']['owned']=True
   self.driver.call.return_value={'activated':'A'*32,'windowFocusRequested':False}
   with patch.object(bridge,'verify_tab',return_value=self.meta):proof=media.prepare_carousel_view(self.driver,binding,self.expected)
-  self.driver.call.assert_called_once_with('activate',binding,'detail');self.assertTrue(media.confirmed_view_preparation(proof))
+  self.driver.call.assert_not_called();self.assertTrue(media.confirmed_view_preparation(proof))
+  self.assertEqual(proof['action'],'verify_visible_owned_tab')
  def test_incomplete_visible_proof_cannot_be_reused(self):
   with patch.object(bridge,'verify_tab',return_value=self.meta):proof=media.prepare_carousel_view(self.driver,self.binding,self.expected)
   for field in ['visible_before','visible_after','selectionSubmitted']:
@@ -69,4 +70,17 @@ class VisibleManualTests(unittest.TestCase):
   with patch.object(bridge,'prepare_target') as prepare:
    media.prepare_media_target(None,binding,self.driver,task)
   prepare.assert_called_once_with(None,binding,self.driver,task)
+ def test_visibility_keeps_exact_verified_url_with_same_note_source(self):
+  binding=copy.deepcopy(self.binding);binding['tabs']['detail']['last_url']=self.url+'?xsec_token=current'
+  with patch.object(bridge,'authorized_window_mode',return_value='foreground'), \
+       patch('xhs_reading_visibility.ensure_visible') as ensure:
+   media.confirm_reading_visibility('/unused',binding,self.driver,self.url+'?xsec_token=previous')
+  ensure.assert_called_once_with('/unused',binding,self.driver,'detail',self.url+'?xsec_token=current')
+ def test_visibility_rejects_different_note_before_preparation(self):
+  binding=copy.deepcopy(self.binding);binding['tabs']['detail']['last_url']='https://www.xiaohongshu.com/explore/'+'3'*24
+  with patch.object(bridge,'authorized_window_mode',return_value='foreground'), \
+       patch('xhs_reading_visibility.ensure_visible') as ensure:
+   with self.assertRaisesRegex(bridge.BridgeError,'UNEXPECTED_TARGET_CHANGE'):
+    media.confirm_reading_visibility('/unused',binding,self.driver,self.url)
+  ensure.assert_not_called()
 if __name__=='__main__':unittest.main()

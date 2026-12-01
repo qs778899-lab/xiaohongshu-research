@@ -1405,11 +1405,12 @@ def prepare_target(project,b,driver,task,*,text_only=False):
         meta=recover_owned_role(project.path,b['binding_name'],b,driver,role)
     args={'stage':stage,'expectedPath':urlparse(url).path}
     if stage=='search':args['query']=p['target']
+    owned_foreground=authorized_window_mode(b,role)=='foreground'
     # Lazy grids and comment pagination may not render in an inactive tab. Select only the
     # collector-owned role before navigation/reading, never a borrowed user tab
     # or its OS window. This is normal target preparation, not a fault retry.
     if (text_only and background_text_allowed(b,stage) and stage in {'search','author','roots','replies'}
-            and b['tabs'][role].get('owned') is True and meta.get('visible') is False):
+            and b['tabs'][role].get('owned') is True and meta.get('visible') is False and not owned_foreground):
         selected=driver.call('activate',b,role)
         if selected.get('activated')!=meta['page'] or selected.get('windowFocusRequested') is not False:
             raise BridgeError('TARGET_RELATION_UNCONFIRMED')
@@ -1434,6 +1435,10 @@ def prepare_target(project,b,driver,task,*,text_only=False):
     # This opt-in is invocation-specific: media can use a body task, but never
     # opts into text_only. Identity, URL, CDP target and all readiness guards
     # above remain mandatory even when the operating-system window is behind.
+    if owned_foreground and (not text_only or stage in {'search','author','roots','replies'}):
+        from xhs_reading_visibility import ensure_visible
+        visible=ensure_visible(project.path,b,driver,role,meta['url'])
+        meta=dict(meta,visible=visible['visible'])
     if text_only is True and background_text_allowed(b,stage):
         if not isinstance(meta.get('visible'),bool):raise BridgeError('TARGET_VISIBILITY_UNCONFIRMED')
         args['backgroundText']=True
@@ -2062,7 +2067,8 @@ VISIBILITY_FAULTS={'TARGET_NOT_VISIBLE','TARGET_VISIBILITY_UNCONFIRMED'}
 
 
 def visibility_probe_version():
-    files=[Path(__file__),Path(__file__).with_name('xhs_bridge_driver.mjs'),Path(__file__).with_name('deep_comments.mjs')]
+    files=[Path(__file__),*[Path(__file__).with_name(name) for name in
+        ('xhs_bridge_driver.mjs','deep_comments.mjs','xhs_reading_visibility.py','xhs_reading_visibility.mjs')]]
     return hashlib.sha256(b''.join(file.read_bytes() for file in files)).hexdigest()
 
 

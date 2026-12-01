@@ -24,7 +24,8 @@ def require(value, code):
 
 def version():
     files = [Path(__file__), Path(media.__file__), Path(bridge.__file__),
-             Path(bridge.__file__).with_name('xhs_bridge_driver.mjs')]
+             *[Path(bridge.__file__).with_name(name) for name in
+               ('xhs_bridge_driver.mjs','xhs_reading_visibility.py','xhs_reading_visibility.mjs')]]
     return hashlib.sha256(b''.join(p.read_bytes() for p in files)).hexdigest()
 
 

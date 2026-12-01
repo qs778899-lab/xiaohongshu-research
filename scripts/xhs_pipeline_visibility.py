@@ -40,7 +40,8 @@ def pending_scope(project, task_ids=None):
 
 def version():
     return hashlib.sha256(b''.join((Path(__file__).parent / name).read_bytes()
-        for name in ('xhs_pipeline_visibility.py', 'xhs_bridge.py', 'xhs_bridge_driver.mjs'))).hexdigest()
+        for name in ('xhs_pipeline_visibility.py', 'xhs_bridge.py', 'xhs_bridge_driver.mjs',
+                     'xhs_reading_visibility.py','xhs_reading_visibility.mjs'))).hexdigest()
 
 
 def eligible(task):
