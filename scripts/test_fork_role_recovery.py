@@ -6,9 +6,18 @@ import xhs_fork_role_recovery as r
 import xhs_current_page_recovery as current
 
 class Driver:
-    def __init__(self,error=None,page='C'*32):self.calls=[];self.error=error;self.page=page
-    def call(self,action,b,role):
+    def __init__(self,error=None,page='C'*32):self.calls=[];self.profile_calls=0;self.error=error;self.page=page
+    def call(self,action,b=None,role=None):
+        if action=='profiles':
+            self.profile_calls+=1
+            return {'daemonRunning':True,'daemonVersion':'2.0.2','profiles':[] if self.error=='offline' else [
+                {'contextId':'context','extensionVersion':'changed' if self.error=='extension' else '1.0.26'}]}
         self.calls.append(action);page=self.page
+        if self.error in ('late-offline','mapped-disconnect') and action=='create':
+            detail='SPECIFIED_PROFILE_OFFLINE' if self.error=='late-offline' else 'profile-disconnected'
+            (Path(b['project'])/'bridge/last-driver-error.json').write_text(json.dumps({
+                'action':action,'role':role,'error':{'code':'SPECIFIED_PROFILE_OFFLINE','detail':detail},'at':r.bridge.legacy.now()}))
+            raise r.bridge.BridgeError('SPECIFIED_PROFILE_OFFLINE')
         if self.error=='unknown' and action=='create':raise r.bridge.BridgeError('COMMAND_OUTCOME_UNKNOWN')
         if action=='create':return {'page':page}
         if action=='metadata':return {'page':page,'url':'' if self.error=='blank' else 'https://www.xiaohongshu.com/explore'}
@@ -35,6 +44,90 @@ class Recovery(unittest.TestCase):
     def tearDown(self):
         for p in reversed(self.ps):p.stop()
         self.tmp.cleanup()
+    def pending_profile_failure(self,error='late-offline'):
+        d=Driver(error)
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,['create'])
+        self.base=self.p/'bridge/binding-forks/replacements/child'/('search-'+'A'*32)
+        self.original_intent=self.base.with_suffix('.intent.json').read_bytes()
+        return d
+
+    def test_profile_offline_preflight_does_not_consume_intent(self):
+        d=Driver('offline')
+        with self.assertRaisesRegex(r.bridge.BridgeError,'SPECIFIED_PROFILE_OFFLINE'):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,[]);self.assertEqual(d.profile_calls,1)
+        self.assertEqual(list((self.p/'bridge/binding-forks/replacements/child').glob('*.intent.json')),[])
+        r.recover(self.p,'child','search',Driver())
+
+    def test_changed_extension_preflight_never_creates(self):
+        d=Driver('extension')
+        with self.assertRaisesRegex(r.bridge.BridgeError,'EXTENSION_CHANGED_RECHECK_REQUIRED'):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,[])
+
+    def test_explicit_unsent_profile_resume_once_preserves_intent_and_proof(self):
+        self.pending_profile_failure();d=Driver()
+        r.recover(self.p,'child','search',d,resume_profile_preflight=True)
+        self.assertEqual(d.calls,['create','metadata','identity']);self.assertEqual(d.profile_calls,1)
+        self.assertEqual(self.base.with_suffix('.intent.json').read_bytes(),self.original_intent)
+        proof=json.loads(self.base.with_suffix('.proof.json').read_text())
+        self.assertIn('profile_preflight_resume',proof)
+        r.effective_roles(self.p,self.saved[-1],self.home)
+
+    def test_unsent_profile_resume_requires_explicit_mode(self):
+        self.pending_profile_failure();d=Driver()
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,[]);self.assertEqual(d.profile_calls,0)
+
+    def test_mapped_profile_disconnect_is_not_known_unsent(self):
+        self.pending_profile_failure('mapped-disconnect');d=Driver()
+        with self.assertRaisesRegex(r.bridge.BridgeError,'UNSENT_PROFILE_PROOF_REQUIRED'):
+            r.recover(self.p,'child','search',d,resume_profile_preflight=True)
+        self.assertEqual(d.calls,[]);self.assertEqual(d.profile_calls,0)
+
+    def test_unsent_profile_resume_rejects_wrong_error_scope_and_time(self):
+        self.pending_profile_failure();path=self.p/'bridge/last-driver-error.json';original=json.loads(path.read_text())
+        for key,value in [('role','detail'),('action','metadata'),('at','2000-01-01T00:00:00+00:00'),('at','invalid')]:
+            error=copy.deepcopy(original);error[key]=value;path.write_text(json.dumps(error));d=Driver()
+            with self.assertRaisesRegex(r.bridge.BridgeError,'UNSENT_PROFILE_PROOF_REQUIRED'):
+                r.recover(self.p,'child','search',d,resume_profile_preflight=True)
+            self.assertEqual(d.calls,[]);self.assertEqual(d.profile_calls,0)
+
+    def test_unsent_profile_resume_requires_original_binding_and_stop(self):
+        self.pending_profile_failure();self.b['state']='changed';d=Driver()
+        with self.assertRaisesRegex(r.bridge.BridgeError,'RESUME_CONTEXT_CHANGED'):
+            r.recover(self.p,'child','search',d,resume_profile_preflight=True)
+        self.assertEqual(d.calls,[])
+        self.b.pop('state')
+        with patch.object(current,'web_exceptions',return_value={'stop':'changed'}):
+            with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d,resume_profile_preflight=True)
+        self.assertEqual(d.calls,[])
+
+    def test_unsent_profile_resume_offline_keeps_one_future_opportunity(self):
+        self.pending_profile_failure();d=Driver('offline')
+        with self.assertRaisesRegex(r.bridge.BridgeError,'SPECIFIED_PROFILE_OFFLINE'):
+            r.recover(self.p,'child','search',d,resume_profile_preflight=True)
+        self.assertFalse(self.base.with_suffix('.profile-resume-intent.json').exists())
+        r.recover(self.p,'child','search',Driver(),resume_profile_preflight=True)
+
+    def test_unsent_profile_resume_unknown_outcome_never_repeats(self):
+        self.pending_profile_failure();d=Driver('unknown')
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d,resume_profile_preflight=True)
+        second=Driver()
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',second,resume_profile_preflight=True)
+        with self.assertRaises(Exception):r.recover(self.p,'child','search',second,resume_known_created='C'*32)
+        self.assertEqual(d.calls,['create']);self.assertEqual(second.calls,[])
+
+    def test_unsent_profile_created_blank_resumes_without_another_create(self):
+        self.pending_profile_failure()
+        with self.assertRaises(Exception):r.recover(self.p,'child','search',Driver('blank'),resume_profile_preflight=True)
+        d=Driver();r.recover(self.p,'child','search',d,resume_known_created='C'*32)
+        self.assertEqual(d.calls,['metadata','identity'])
+        r.effective_roles(self.p,self.saved[-1],self.home)
+
+    def test_unsent_profile_proof_tamper_refuses_later_projection(self):
+        self.pending_profile_failure();r.recover(self.p,'child','search',Driver(),resume_profile_preflight=True)
+        path=self.base.with_suffix('.profile-preflight-error.json');path.write_text(path.read_text()+' ')
+        with self.assertRaises(Exception):r.effective_roles(self.p,self.saved[-1],self.home)
     def test_valid_missing_role_append_proof_and_same_session(self):
         d=Driver();o=r.recover(self.p,'child','search',d);self.assertTrue(o['home_verified']);self.assertEqual(d.calls,['create','metadata','identity']);self.assertEqual(self.saved[0]['tabs']['search']['session'],'lease-search');self.assertEqual(self.saved[0]['fork_home_verification'],self.b['fork_home_verification']);r.effective_roles(self.p,self.saved[0],self.home)
     def test_no_absence_proof_refuses_before_create(self):
@@ -211,5 +304,121 @@ class Recovery(unittest.TestCase):
         f=Path(intent['before_binding']['file']);f.write_text(f.read_text()+' ');d=Driver(page='E'*32)
         with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
         self.assertEqual(d.calls,[])
+
+class InheritedRecovery(unittest.TestCase):
+    setUp=Recovery.setUp
+    tearDown=Recovery.tearDown
+    retire_first_replacement=Recovery.retire_first_replacement
+
+    def inherit(self,kind=None):
+        self.b.pop('current_page_revalidation')
+        self.b['binding_kind']=kind or r.nr.MANUAL_FORK_KIND
+        self.b['authorization']='Continue the existing read-only research task'
+        self.b['manual_excluded_note_ids']=[]
+        path=r.nr.fork_path(self.p,'intents','inherited-authority')
+        path.parent.mkdir(parents=True,exist_ok=True)
+        record={'kind':self.b['binding_kind'],'scope':'rendered_public_web_only',
+                'intent_id':'inherited-authority','project':str(self.p),
+                'child_name':'child','child_projection':r.nr.fork_projection(self.b),
+                'stop_hashes':{'stop':'sha'}}
+        path.write_text(json.dumps(record))
+        self.b['web_parent_authorization']={'file':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+        patcher=patch.object(r.nr,'fork_authority',return_value={'stop':'sha'})
+        self.validator=patcher.start();self.ps.append(patcher)
+        patcher=patch.object(r.bridge,'assert_web_project_access',return_value=None)
+        patcher.start();self.ps.append(patcher)
+
+    def test_inherited_manual_parent_can_replace_only_missing_role(self):
+        self.inherit();d=Driver()
+        with patch.object(current,'web_exceptions',side_effect=AssertionError('wrong grant validator')):
+            out=r.recover(self.p,'child','search',d)
+        self.assertTrue(out['home_verified'])
+        self.assertEqual(d.calls,['create','metadata','identity'])
+        self.assertEqual(self.saved[-1]['tabs']['detail'],self.b['tabs']['detail'])
+        self.assertEqual(self.saved[-1]['tabs']['search']['session'],'lease-search')
+        self.assertIs(self.validator.call_args.kwargs['home_required'],False)
+        self.assertEqual(self.validator.call_args.args[1]['tabs']['search']['page'],'A'*32)
+        self.assertNotIn('search',self.b['tabs'])
+        r.effective_roles(self.p,self.saved[-1],self.home)
+
+    def test_inherited_direct_parent_also_uses_its_typed_authority(self):
+        self.inherit(r.nr.FORK_KIND);d=Driver()
+        out=r.recover(self.p,'child','search',d)
+        self.assertTrue(out['home_verified'])
+        self.assertEqual(d.calls,['create','metadata','identity'])
+        self.assertEqual(r.grant_validation_binding(self.p,self.saved[-1])['tabs']['search']['page'],'A'*32)
+
+    def test_inherited_stop_change_refuses_before_create(self):
+        self.inherit();self.validator.return_value={'stop':'changed'};d=Driver()
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,[])
+
+    def test_inherited_parent_validation_failure_never_creates(self):
+        self.inherit();self.validator.side_effect=r.bridge.BridgeError('FORK_PARENT_GRANT_CHANGED');d=Driver()
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,[])
+
+    def test_inherited_project_stop_never_creates(self):
+        self.inherit();d=Driver()
+        with patch.object(r.bridge,'assert_web_project_access',side_effect=r.bridge.legacy.StopRun('project stopped')):
+            with self.assertRaises(r.bridge.legacy.StopRun):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,[])
+        self.validator.assert_not_called()
+
+    def test_inherited_wrong_scope_is_rejected_even_with_valid_file_hash(self):
+        self.inherit();path=Path(self.b['web_parent_authorization']['file']);record=json.loads(path.read_text())
+        record['scope']='another-channel';path.write_text(json.dumps(record))
+        self.b['web_parent_authorization']['sha256']=hashlib.sha256(path.read_bytes()).hexdigest();d=Driver()
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,[])
+
+    def test_inherited_authority_bytes_change_refuses_before_create(self):
+        self.inherit();path=Path(self.b['web_parent_authorization']['file']);path.write_text(path.read_text()+' ');d=Driver()
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,[])
+
+    def test_inherited_context_change_refuses_before_create(self):
+        self.inherit();self.b['context_id']='another-context';d=Driver()
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,[])
+
+    def test_invalid_present_current_grant_never_downgrades_to_inherited(self):
+        self.inherit();self.b['current_page_revalidation']={};d=Driver()
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,[])
+        self.validator.assert_not_called()
+
+    def test_inherited_wrong_uid_does_not_adopt_role(self):
+        self.inherit()
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',Driver('uid'))
+        self.assertEqual(self.saved,[])
+
+    def test_inherited_unknown_creation_is_never_repeated(self):
+        self.inherit();d=Driver('unknown')
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',d)
+        self.assertEqual(d.calls,['create'])
+
+    def test_inherited_known_created_resume_does_not_recreate(self):
+        self.inherit()
+        with self.assertRaises(r.bridge.BridgeError):r.recover(self.p,'child','search',Driver('blank'))
+        d=Driver();r.recover(self.p,'child','search',d,resume_known_created='C'*32)
+        self.assertEqual(d.calls,['metadata','identity'])
+        r.effective_roles(self.p,self.saved[-1],self.home)
+
+    def test_inherited_second_generation_preserves_immutable_chain(self):
+        self.inherit();self.retire_first_replacement()
+        prior=copy.deepcopy(self.b['fork_role_replacements']['search']);raw=Path(prior['file']).read_bytes()
+        r.recover(self.p,'child','search',Driver(page='E'*32));b=self.saved[-1]
+        record=json.loads(Path(b['fork_role_replacements']['search']['file']).read_text())
+        self.assertEqual(record['previous_replacement'],prior)
+        self.assertEqual(record['current_grant']['authorization'],self.b['web_parent_authorization'])
+        self.assertEqual(Path(prior['file']).read_bytes(),raw)
+        self.assertEqual(r.effective_roles(self.p,b,self.home)['search']['page'],'E'*32)
+
+    def test_inherited_grant_reference_change_invalidates_existing_proof(self):
+        self.inherit();r.recover(self.p,'child','search',Driver());b=self.saved[-1]
+        b['web_parent_authorization']['sha256']='0'*64
+        with self.assertRaises(r.bridge.BridgeError):r.effective_roles(self.p,b,self.home)
 
 if __name__=='__main__':unittest.main()

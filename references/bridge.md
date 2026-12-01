@@ -90,6 +90,10 @@ worker 消费现有 SQLite 中的 native 研究任务。API 任务仍保留原�
 
 已有 fork 角色再次丢失时，普通 `recover` 只确认精确缺失并归档，不沿用旧首页证明直接创建。出现 `FORK_REPLACEMENT_HOME_REVERIFICATION_REQUIRED` 后，使用 `xhs_fork_role_recovery.py --project P --binding B --role search`（或实际缺失的 detail）；前提是同角色、同 session 的 exact absent 记录与原网页授权仍有效。
 
+角色恢复按实际授权类型核验：既有当前页授权保持原流程；直接继承或人工恢复后派生的网页授权使用原完整父授权链及其停止记录快照，不要求伪造一份当前页授权。替代证明绑定这份具体授权、原角色缺失凭据与相同 session；任一授权或停止记录变化即拒绝。首页通过后仍需正常 `recover` 和真实正文复核，不能直接视为搜索或评论恢复完成。
+
+创建意图落盘前先核对原配置连接与扩展版本；离线检查不消耗创建机会。若检查与提交之间断线，旧意图只能在原驱动记录明确证明创建前的配置查找失败时使用一次 `--resume-profile-preflight`：必须是该角色的 `create`、code 与 detail 均精确为 `SPECIFIED_PROFILE_OFFLINE`、错误时间处于意图后60秒内，且原绑定、授权、停止记录均未改变、没有 created 或 proof。再次核对原配置在线后，保留原意图并追加错误凭据和一次接续意图；此后不再重发。映射的断线报错、超时、结果未知、错误范围或时间不符均不适用。已知 created 的首页续核保留这条接续凭据，不再创建标签。
+
 恢复记录只追加：后代证明链接前代文件与 SHA，逐代核对原账号、首页、grant 和 STOP，旧证明不覆盖。创建结果未知不重试；只有已归档确切 created ID、但首页尚未就绪时，才允许一次 `--resume-known-created ID`，仅续核该 ID。成功后先普通 `recover`，再实际读取已知原帖并审读，之后接续搜索。
 
 仅当用户已授权该 Chrome 研究任务的应用前置时，可在本绑定 `app_foreground_authorization` 记录依据。同账号与原目标先通过校验、原标签激活后仍不可见，才尝试一次固定 Chrome 应用激活；随后必须再次验证同账号、同目标和实际可见性。不会枚举其他窗口；失败保留原断点，未记录授权的绑定维持原行为。
