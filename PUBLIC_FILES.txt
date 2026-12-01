@@ -215,3 +215,7 @@ scripts/test_profile_header.mjs
 scripts/test_profile_header.py
 scripts/xhs_profile_header.mjs
 scripts/xhs_profile_header.py
+scripts/test_tab_diagnostics.mjs
+scripts/test_tab_diagnostics.py
+scripts/xhs_tab_diagnostics.mjs
+scripts/xhs_tab_diagnostics.py
