@@ -39,6 +39,7 @@ def collect(project,name,task_id,intent,pages=3,*,driver_factory=bridge.Driver,n
             require(binding.get('tabs',{}).get('search',{}).get('owned') is True
                     and binding.get('transport_surface')!='browser','USER_SEARCH_OWNED_TARGET_REQUIRED')
             require(not base.with_suffix('.intent.json').exists(),'USER_SEARCH_INTENT_ALREADY_USED')
+            window_route=bridge.authorized_window_mode(binding,'search')
             driver=driver_factory(binding['runtime'])
             with browser_turn(project,binding,lambda:bridge.lease(project,binding),time.monotonic()+pages*10+60,
                               project/'bridge'/'PAUSE') as keys:
@@ -54,9 +55,11 @@ def collect(project,name,task_id,intent,pages=3,*,driver_factory=bridge.Driver,n
                         'contextId':binding['context_id'],'extensionVersion':bridge.effective_extension_version(binding),
                         'page':binding['tabs'][role]['page'],'session':binding['tabs'][role]['session'],
                         'backgroundText':background}
+                    if window_route=='foreground':cfg.update(windowMode='foreground',ownedWindowMode=True)
                     ref=archive(base.with_suffix('.intent.json'),{'kind':'rendered_user_search_intent_v1',
                         'at':xp.legacy.now(),'binding':name,'query_task':task_id,'query':cfg['query'],
                         'page':cfg['page'],'uid':cfg['uid'],'pages':pages,'background_text':background,
+                        'window_mode':cfg.get('windowMode','background' if background else 'foreground'),
                         'maximum_user_selection_clicks':1,
                         'task_cursor_and_completion_unchanged':True,
                         'source_hashes':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in
@@ -105,6 +108,7 @@ def collect(project,name,task_id,intent,pages=3,*,driver_factory=bridge.Driver,n
                     require(after['page']==cfg['page'] and ident.get('uid')==cfg['uid']
                             and ident.get('url')==after.get('url'),'USER_SEARCH_TARGET_UNCONFIRMED')
                     bridge.save_binding(project,name,binding)
+                    if not ended and gap is None:gap='USER_SEARCH_PAGE_BUDGET'
                     result={'ok':True,'intent':ref,'query':cfg['query'],'snapshots':snapshots,
                         'unique_users_observed':len(seen),'pages_observed':pages_observed,
                         'capture_observations':len(snapshots),'explicit_end_observed':ended,

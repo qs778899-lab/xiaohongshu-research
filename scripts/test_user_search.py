@@ -22,7 +22,7 @@ class UserSearch(unittest.TestCase):
             'extension_version':'1.0.27','profile_guard_key':'a'*64,
             'tabs':{'search':{'owned':True,'page':'A'*32,'session':'xhs-synthetic-search'}}}
         bridge.save_binding(self.project,'test',self.b);self.calls=[];self.sleeps=[];self.mode='全部';self.captures=0
-        self.prepares=[];self.background_flags=[]
+        self.prepares=[];self.background_flags=[];self.window_modes=[]
         self.stack=ExitStack()
         @contextmanager
         def lease(*args):yield ['synthetic']
@@ -47,6 +47,8 @@ class UserSearch(unittest.TestCase):
                 outer.assertEqual(action,'identity');return {'uid':identity_uid,'url':outer.url}
         def node(runtime,cfg):
             kind=cfg['action'];outer.calls.append(kind);outer.background_flags.append(cfg['backgroundText'])
+            outer.window_modes.append((cfg.get('windowMode','background' if cfg['backgroundText'] else 'foreground'),
+                                       cfg.get('ownedWindowMode',False)))
             if kind==error:raise bridge.BridgeError('USER_SEARCH_OUTCOME_UNKNOWN')
             result={'page':'A'*32,'uid':fixture.UID,'url':outer.url,'targetVerified':True}
             if kind=='select_users':outer.mode='用户'
@@ -69,6 +71,7 @@ class UserSearch(unittest.TestCase):
         self.assertEqual(result['unique_users_observed'],2);self.assertEqual(result['pages_observed'],2)
         self.assertFalse(result['note_search_complete']);self.assertFalse(result['semantic_reviewed'])
         self.assertTrue(result['notes_channel_restored']);self.assertEqual(self.sleeps,[1,10])
+        self.assertEqual(result['gap'],'USER_SEARCH_PAGE_BUDGET')
         self.assertEqual(self.calls,['select_users','state','capture','advance','capture','select_notes','state'])
         for ref in result['snapshots']+[result['receipt']]:
             self.assertEqual(hashlib.sha256(Path(ref['file']).read_bytes()).hexdigest(),ref['sha256'])
@@ -117,6 +120,28 @@ class UserSearch(unittest.TestCase):
         self.assertTrue(all(self.background_flags));self.assertEqual(self.db.task(self.tid),before)
         intent=json.loads(Path(result['intent']['file']).read_text())
         self.assertTrue(intent['background_text']);self.assertFalse(result['semantic_reviewed'])
+
+    def test_authorized_owned_routing_survives_all_user_channel_actions(self):
+        bridge.save_binding(self.project,'test',{**self.b,'background_text_collection':True,
+            'foreground_window_roles':['search'],'app_foreground_authorization':'Use the owned research window.'})
+        result=self.invoke()
+        self.assertTrue(all(self.background_flags))
+        self.assertEqual(self.window_modes,[('foreground',True)]*len(self.calls))
+        self.assertTrue(result['notes_channel_restored'])
+        self.assertEqual(json.loads(Path(result['intent']['file']).read_text())['window_mode'],'foreground')
+
+    def test_unrequested_role_does_not_gain_owned_foreground_routing(self):
+        bridge.save_binding(self.project,'test',{**self.b,'background_text_collection':True,
+            'foreground_window_roles':['detail'],'app_foreground_authorization':'Only the detail role.'})
+        self.invoke(end=True)
+        self.assertEqual(self.window_modes,[('background',False)]*len(self.calls))
+
+    def test_foreground_role_without_authorization_cannot_submit_user_actions(self):
+        bridge.save_binding(self.project,'test',{**self.b,'background_text_collection':True,
+            'foreground_window_roles':['search']})
+        with self.assertRaisesRegex(bridge.BridgeError,'AUTHORIZATION_REQUIRED'):self.invoke()
+        self.assertEqual(self.calls,[])
+        self.assertEqual(self.prepares,[])
 
     def test_string_opt_in_keeps_foreground_protection(self):
         bridge.save_binding(self.project,'test',{**self.b,'background_text_collection':'true'})

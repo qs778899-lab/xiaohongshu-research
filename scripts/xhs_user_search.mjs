@@ -96,9 +96,13 @@ export async function executeUserAction(sendCommandFull,cfg) {
   if(!/^[A-Fa-f0-9]{32}$/.test(cfg.page||'')||!/^xhs-[\w-]{1,100}$/.test(cfg.session||'')||
       !/^[\w-]{1,128}$/.test(cfg.contextId||'')||!/^[a-f0-9]{24}$/.test(cfg.uid||''))
     throw new Error('USER_SEARCH_BINDING_REQUIRED');
+  const windowMode=cfg.windowMode===undefined?(cfg.backgroundText===true?'background':'foreground'):cfg.windowMode;
+  if(!['background','foreground'].includes(windowMode) ||
+      cfg.windowMode==='foreground' && cfg.ownedWindowMode!==true)
+    throw new Error('OWNED_FOREGROUND_AUTHORIZATION_REQUIRED');
   const result=await sendCommandFull('exec',{code:userExpression(cfg),page:cfg.page,
     contextId:cfg.contextId,session:cfg.session,surface:'adapter',siteSession:'persistent',
-    windowMode:cfg.backgroundText===true?'background':'foreground'});
+    windowMode});
   if(result?.page!==cfg.page)throw new Error('EXEC_TARGET_MISMATCH');
   if(result.data?.error)throw new Error(result.data.error);
   if(result.data?.uid!==cfg.uid)throw new Error('ACCOUNT_MISMATCH');
