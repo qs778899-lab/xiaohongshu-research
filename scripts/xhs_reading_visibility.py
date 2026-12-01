@@ -58,7 +58,7 @@ def ensure_visible(project,binding,driver,role,url,*,sleep=time.sleep,activate_a
                                 **expected,'document':epoch}).encode()).hexdigest()
     root=Path(project)/'bridge/reading-visibility'/key;directory=root
     from xhs_window_restore import archive
-    submitted=False;app_submitted=False;intent=None;reveal_result=None
+    submitted=False;app_submitted=False;app_attempted=False;intent=None;reveal_result=None
     try:
         if first['visible']:
             sleep(.2);second=observe(epoch)
@@ -98,12 +98,20 @@ def ensure_visible(project,binding,driver,role,url,*,sleep=time.sleep,activate_a
                     raise bridge.BridgeError('READING_SELECTION_UNCONFIRMED')
                 after_selection=observe(epoch)
             if not after_selection['visible']:
+                app_attempted=True
                 try:app_submitted=activate_app()
                 except (OSError,subprocess.SubprocessError):raise bridge.BridgeError('TARGET_NOT_VISIBLE') from None
         stable=0;last=observations[-1]
         for index in range(4):
             sleep(.3 if stable else 1)
             last=observe(epoch);stable=stable+1 if last['visible'] else 0
+            # A focused container can briefly report visible before the app
+            # settles. Use the same episode's single authorized app action if
+            # the later stable checks observe loss; never replay an old intent.
+            if not last['visible'] and submitted and not app_attempted:
+                app_attempted=True
+                try:app_submitted=activate_app()
+                except (OSError,subprocess.SubprocessError):raise bridge.BridgeError('TARGET_NOT_VISIBLE') from None
             if stable>=2:
                 result={'kind':'owned_reading_visibility_result_v1','at':xp.legacy.now(),
                     'observations':observations,'selection_submitted':submitted,

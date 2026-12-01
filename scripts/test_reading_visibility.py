@@ -50,6 +50,11 @@ class ReadingVisibility(unittest.TestCase):
         self.assertTrue(result['recovery_attempted']);self.assertEqual(self.actions.count('activate'),1)
         self.assertEqual(self.apps,1);self.assertTrue(list((self.project/'bridge/reading-visibility').glob('*/result.json')))
 
+    def test_visibility_loss_after_initial_reveal_uses_same_single_app_budget(self):
+        result=self.invoke([False,False,True,False,True,True])
+        self.assertTrue(result['stable_visibility_verified']);self.assertEqual(self.apps,1)
+        self.assertEqual(self.actions.count('activate'),1);self.assertEqual(self.actions.count('reveal'),1)
+
     def test_persistent_hidden_state_does_not_repeat_selection_after_restart(self):
         with self.assertRaisesRegex(bridge.BridgeError,'TARGET_NOT_VISIBLE'):self.invoke([False]*8)
         self.assertEqual(self.actions.count('activate'),1)
