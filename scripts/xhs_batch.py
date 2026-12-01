@@ -535,7 +535,10 @@ def main():
         if args.checkpoint_file and (args.checkpoint_file.exists() or args.checkpoint_file.is_symlink()):
             raise legacy.ResearchError("Bridge checkpoint output already exists; choose a unique destination")
         from xhs_bridge import work as bridge_work
-        result=bridge_work(args.project, args.binding,
+        from xhs_pipeline_visibility import recover_pending, write_pending_scope
+        recovery = recover_pending(args.project, args.binding, task_ids)
+        try:
+            result=bridge_work(args.project, args.binding,
                     units=min(100, args.units * (args.max_batches if args.command == "work" else 1)),
                     max_seconds=args.max_seconds, interval=args.interval, task_ids=task_ids,
                     review_limit=args.review_limit, search_pages=args.search_pages,
@@ -543,6 +546,11 @@ def main():
                     home_restore_authorization=args.home_restore_authorization,
                     fast_mode=args.fast_mode,
                     emit=lambda value: print(json.dumps(value, ensure_ascii=False), flush=True) if value.get('event') in {'unit','waiting'} else None)
+        finally:
+            # A local gap or an access stop cannot erase the outstanding scope.
+            pending = write_pending_scope(args.project, task_ids)
+        result['local_window_recovery'] = recovery
+        result['pending_scope'] = pending
         if args.checkpoint_file:
             args.checkpoint_file.parent.mkdir(parents=True,exist_ok=True)
             with args.checkpoint_file.open('x',encoding='utf-8') as output:

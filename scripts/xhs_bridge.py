@@ -122,6 +122,21 @@ def safe_url(url):
     return url
 
 
+def authorized_window_mode(binding, role):
+    """Window foreground routing requires the existing per-binding opt-in."""
+    roles = binding.get('foreground_window_roles', [])
+    if not isinstance(roles, list) or any(r not in {'search', 'detail'} for r in roles):
+        raise BridgeError('WINDOW_MODE_ROLES_INVALID')
+    if role not in roles:
+        return 'background'
+    authorization = binding.get('app_foreground_authorization')
+    if (binding.get('transport_surface') == 'browser'
+            or binding.get('tabs', {}).get(role, {}).get('owned') is not True
+            or not isinstance(authorization, str) or not authorization.strip()):
+        raise BridgeError('OWNED_FOREGROUND_AUTHORIZATION_REQUIRED')
+    return 'foreground'
+
+
 class Driver:
     def __init__(self, runtime):
         self.runtime = dict(runtime)
@@ -174,6 +189,8 @@ class Driver:
             from xhs_concurrency import claim_targets
             claim_targets(binding['project'], binding)
         cfg = {'action': action, 'packageRoot': self.runtime['package_root'], **fields}
+        # Per-call fields cannot authorize a foreground window or borrowed tab.
+        cfg.pop('windowMode', None); cfg.pop('ownedWindowMode', None)
         if binding:
             cfg.update(contextId=binding['context_id'], session=binding['session'], uid=binding['account_uid'])
             if binding.get('transport_surface') == 'browser':
@@ -184,6 +201,8 @@ class Driver:
                 if not slot.get('session'):raise BridgeError('ROLE_SESSION_REQUIRED')
                 cfg['session']=slot['session']
                 if slot.get('page'):cfg['tab']=slot['page']
+                if authorized_window_mode(binding, role) == 'foreground':
+                    cfg.update(windowMode='foreground', ownedWindowMode=True)
         env = dict(os.environ)
         # Remove user defaults and alternate transports; never repurpose HOME.
         for key in list(env):

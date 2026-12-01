@@ -786,6 +786,24 @@ def validate_review(review,probe):
     nr.require({'/title','/body','/authors'}<=set(review.get('positions',[])),'MANUAL_REVIEW_POSITIONS_REQUIRED')
     nr.require(review.get('comments_read') is False and review.get('media_read') is False,'MANUAL_HEALTH_CHECK_SCOPE_ONLY')
 
+def readonly_recheck_root(root, prior_grant, fingerprint):
+    """Allow one execution-permission continuation before any browser read.
+
+    Account restrictions, unknown command outcomes and partial browser reads do
+    not qualify. The original failure remains immutable.
+    """
+    if not (root/'attempt.json').exists():return root
+    names={p.name for p in root.iterdir()}
+    nr.require(names <= {'attempt.json','failure.json','execution-permission-resume'}
+               and 'failure.json' in names,'MANUAL_RECHECK_ALREADY_ATTEMPTED')
+    attempt=check_pointer(pointer(root/'attempt.json'))
+    failure=check_pointer(pointer(root/'failure.json'))
+    nr.require(attempt.get('prior_grant')==prior_grant
+               and attempt.get('code_fingerprint')==fingerprint
+               and failure.get('error')=='CONNECTOR_PERMISSION_DENIED',
+               'MANUAL_RECHECK_ALREADY_ATTEMPTED')
+    return root/'execution-permission-resume'
+
 def recheck(project,name):
     """One same-page read after a local validator fix; never navigate/retry access."""
     project=Path(project).resolve();b=bridge.load_binding(project,name)
@@ -805,6 +823,8 @@ def recheck(project,name):
     root=Path(old_ref['file']).parent/'rechecks'/key;root.mkdir(parents=True,exist_ok=True)
     with nr.locked_stops(b['profile_guard_key'],b['account_uid']) as keys:
         nr.require(nr.current_stops(keys)==old['stops']==attempt['stops'],'MANUAL_STOP_CHANGED')
+        root=readonly_recheck_root(root,old_ref,code_fingerprint())
+        root.mkdir(parents=True,exist_ok=True)
         nr.require(not (root/'attempt.json').exists(),'MANUAL_RECHECK_ALREADY_ATTEMPTED')
         evidence(root/'attempt.json',{'at':xp.legacy.now(),'prior_grant':old_ref,
                  'code_fingerprint':code_fingerprint(),'scope':'same_normal_note_read_only_no_navigation'})

@@ -59,11 +59,18 @@ export function requirePinnedProfile(status, contextId, extensionVersion) {
 // OpenCLI 2.0.2 / extension 1.0.26 pageScopedResult returns a CDP targetId,
 // not a numeric chrome.tabs id. Owned-lease resolution may fall back; retain
 // and verify that returned identity before accepting any screenshot bytes.
+export function boundWindowMode(cfg) {
+  if (cfg.windowMode === undefined || cfg.windowMode === 'background') return 'background';
+  if (cfg.windowMode === 'foreground' && cfg.ownedWindowMode === true && cfg.surface !== 'browser')
+    return 'foreground';
+  throw new Error('OWNED_FOREGROUND_AUTHORIZATION_REQUIRED');
+}
+
 export async function captureBoundScreenshot(sendCommandFull, cfg, guardCode) {
   const isTarget=value=>typeof value==='string' && /^[A-Fa-f0-9]{32}$/.test(value);
   if(!isTarget(cfg.tab))throw new Error('SCREENSHOT_REGISTERED_TARGET_REQUIRED');
   const bound={contextId:cfg.contextId,session:cfg.session,page:cfg.tab,
-    surface:cfg.surface || 'adapter',siteSession:'persistent',windowMode:'background'};
+    surface:cfg.surface || 'adapter',siteSession:'persistent',windowMode:boundWindowMode(cfg)};
   const command=async(action,fields)=>{
     const result=await sendCommandFull(action,{...bound,...fields});
     const actual=result?.page;
@@ -103,7 +110,7 @@ export async function executeBoundDom(sendCommandFull,cfg,code) {
   const isTarget=value=>typeof value==='string' && /^[A-Fa-f0-9]{32}$/.test(value);
   if(!isTarget(cfg.tab))throw new Error('EXEC_REGISTERED_TARGET_REQUIRED');
   const result=await sendCommandFull('exec',{code,contextId:cfg.contextId,session:cfg.session,page:cfg.tab,
-    surface:cfg.surface || 'adapter',siteSession:'persistent',windowMode:'background'});
+    surface:cfg.surface || 'adapter',siteSession:'persistent',windowMode:boundWindowMode(cfg)});
   const actual=result?.page;
   if(!isTarget(actual) || actual!==cfg.tab) {
     const error=new Error(isTarget(actual)?'EXEC_TARGET_MISMATCH':'EXEC_TARGET_IDENTITY_UNCONFIRMED');
@@ -1127,6 +1134,10 @@ export function carouselDom(opts) {
 }
 
 async function main(cfg) {
+  const windowMode = cfg.windowMode === undefined ? 'background' : cfg.windowMode;
+  if (!['background', 'foreground'].includes(windowMode) ||
+      (windowMode === 'foreground' && (cfg.ownedWindowMode !== true || cfg.surface === 'browser')))
+    throw new Error('OWNED_FOREGROUND_AUTHORIZATION_REQUIRED');
   if (['active_user_tab','diagnose_active_user_tab'].includes(cfg.action)) {
     const pkg=path.resolve(cfg.packageRoot);
     const load=p=>import(pathToFileURL(path.join(pkg,'dist/src',p)).href);
@@ -1213,7 +1224,7 @@ async function main(cfg) {
   const {BrowserBridge}=await load('browser/bridge.js');
   const bridge=new BrowserBridge();
   try {
-    const page=await bridge.connect({contextId:cfg.contextId,session:cfg.session,windowMode:'background',timeout:10,
+    const page=await bridge.connect({contextId:cfg.contextId,session:cfg.session,windowMode,timeout:10,
       surface:cfg.surface || 'adapter',siteSession:'persistent'});
     if (cfg.action==='create') {
       if(cfg.surface==='browser')throw new Error('USER_TAB_CREATE_NOT_ALLOWED');
@@ -1232,7 +1243,7 @@ async function main(cfg) {
       const {sendCommandFull}=await load('browser/daemon-client.js');
       try {
         await sendCommandFull('tabs',{op:'select',page:cfg.tab,contextId:cfg.contextId,
-          session:cfg.session,surface:cfg.surface || 'adapter',siteSession:'persistent',windowMode:'background'});
+          session:cfg.session,surface:cfg.surface || 'adapter',siteSession:'persistent',windowMode});
         return {state:'exact_registered_target_selected'};
       } catch(error) {
         const message=String(error?.message || error);
@@ -1290,7 +1301,7 @@ async function main(cfg) {
       publicUrl(cfg.url);
       const {sendCommandFull}=await load('browser/daemon-client.js');
       const result=await sendCommandFull('navigate',{contextId:cfg.contextId,session:cfg.session,page:cfg.tab,
-        surface:cfg.surface || 'adapter',siteSession:'persistent',windowMode:'background',url:cfg.url});
+        surface:cfg.surface || 'adapter',siteSession:'persistent',windowMode,url:cfg.url});
       if(result.page!==cfg.tab)throw new Error('TARGET_MISMATCH');
       return {navigationSubmitted:true};
     }

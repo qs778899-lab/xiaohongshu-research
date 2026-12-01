@@ -747,4 +747,26 @@ class ManualTabTests(unittest.TestCase):
         with self.assertRaisesRegex(bridge.BridgeError,'MANUAL_AUTHORITY_CHANGED'):
             m.recheck(self.p,'manual')
 
+    def test_permission_continuation_is_readonly_bounded_and_keeps_failure(self):
+        root=self.p/'recheck';root.mkdir()
+        grant={'file':'synthetic-grant','sha256':'a'*64};fingerprint={'code':'synthetic'}
+        (root/'attempt.json').write_text(json.dumps({'prior_grant':grant,'code_fingerprint':fingerprint}))
+        (root/'failure.json').write_text(json.dumps({'error':'CONNECTOR_PERMISSION_DENIED'}))
+        before=(root/'failure.json').read_bytes()
+        continuation=m.readonly_recheck_root(root,grant,fingerprint)
+        self.assertEqual(continuation,root/'execution-permission-resume')
+        continuation.mkdir();(continuation/'attempt.json').write_text('{}')
+        self.assertTrue((m.readonly_recheck_root(root,grant,fingerprint)/'attempt.json').exists())
+        self.assertEqual((root/'failure.json').read_bytes(),before)
+
+    def test_permission_continuation_rejects_access_unknown_and_partial_reads(self):
+        grant={'file':'synthetic','sha256':'a'*64};fingerprint={'code':'synthetic'}
+        for i,error in enumerate(['ACCESS_STOP','COMMAND_OUTCOME_UNKNOWN','CONNECTOR_PERMISSION_DENIED']):
+            root=self.p/str(i);root.mkdir()
+            (root/'attempt.json').write_text(json.dumps({'prior_grant':grant,'code_fingerprint':fingerprint}))
+            (root/'failure.json').write_text(json.dumps({'error':error}))
+            if error=='CONNECTOR_PERMISSION_DENIED':(root/'metadata.json').write_text('{}')
+            with self.assertRaisesRegex(bridge.BridgeError,'MANUAL_RECHECK_ALREADY_ATTEMPTED'):
+                m.readonly_recheck_root(root,grant,fingerprint)
+
 if __name__=='__main__':unittest.main()
