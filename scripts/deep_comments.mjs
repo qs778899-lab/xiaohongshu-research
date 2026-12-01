@@ -728,6 +728,18 @@ async function readRenderedBatch(options) {
     } else if (pending) {
       const remainingWait = (pending.minimumWaitMs || 400) - (Date.now() - pending.submittedAt);
       if (remainingWait > 0) handoff('root_render_pending', null, remainingWait);
+      // A hidden document can throttle its lazy loader after a submitted scroll.
+      // Keep that exact intent for two scheduler observations, without another
+      // scroll, invented progress or an unbounded background wait.
+      const hiddenObservations = Number.isInteger(pending.hiddenObservations)
+        ? Math.max(0, pending.hiddenObservations) : 0;
+      if (document.visibilityState === 'hidden' && hiddenObservations < 2) {
+        pending.hiddenObservations = hiddenObservations + 1;
+        rootScrollProgress.lastObservation = {state: 'hidden_document_render_pending',
+          observedAt: Date.now(), attempt: pending.attempt,
+          hiddenObservations: pending.hiddenObservations};
+        handoff('root_hidden_render_pending', null, 1000);
+      }
       // A submitted scroll is settled exactly once, on a later real snapshot.
       // No new IDs is a bounded stall observation, never platform-end evidence.
       rootScrollProgress.stalledRounds++;
@@ -927,7 +939,7 @@ async function readRenderedBatch(options) {
       ...(checkpoint ? {checkpoint, waitHandedToScheduler: !!options.yieldOnWait} : {}),
       observedRootIds: [...previousObserved], rootPaginationState, explicitEnd,
       documentObservation: {source: 'performance.timeOrigin', timeOrigin: documentTimeOrigin,
-        startedAt, observedAt: Date.now()},
+        startedAt, observedAt: Date.now(), visibilityState: document.visibilityState || null},
       ...(rootRepairProbe ? {rootRepairObservation: {...rootRepairProbe, scrollsSubmitted: repairScrolls,
         priorRootState: priorRootScroll.state || null, priorStalledRounds: priorRootScroll.stalledRounds || 0}} : {}),
       rootEndBasis: replyScope ? null : confirmedEmpty() ? 'rendered_comment_empty_state' : explicitEnd ? 'rendered_end_signal'

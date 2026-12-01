@@ -215,3 +215,7 @@ scripts/test_profile_header.mjs
 scripts/test_profile_header.py
 scripts/xhs_profile_header.mjs
 scripts/xhs_profile_header.py
+scripts/xhs_window_restore.py
+scripts/xhs_window_restore.mjs
+scripts/test_window_restore.py
+scripts/test_window_restore.mjs

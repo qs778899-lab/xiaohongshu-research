@@ -978,6 +978,35 @@ for(const options of [{outsideScope:true},{zeroHeight:true}]) {
   assert.equal(result.results.length, 2);
 }
 
+// Hidden lazy-loader observations defer an existing action only twice. They
+// neither issue another scroll nor create platform-end or progress evidence.
+{
+  const f=rootPagingFixture();f.context.document.visibilityState='hidden';
+  let result=await bridgeRead(f),progress=savedProgress(result);
+  assert.equal(f.state.scrolls,1);
+  for(let observation=1;observation<=2;observation++) {
+    f.state.now+=10000;result=await bridgeRead(f,progress);progress=savedProgress(result);
+    assert.equal(result.deepCoverage.rootScrollProgress.pendingIntent.hiddenObservations,observation);
+    assert.equal(result.deepCoverage.rootScrollProgress.stalledRounds,0);
+    assert.equal(result.deepCoverage.checkpoint.reason,'root_hidden_render_pending');
+    assert.equal(result.deepCoverage.rootPaginationState,'pending');
+    assert.equal(result.deepCoverage.explicitEnd,false);assert.equal(f.state.scrolls,1);
+  }
+  f.state.now+=10000;result=await bridgeRead(f,progress);
+  assert.equal(result.deepCoverage.rootScrollProgress.stalledRounds,1,'Hidden waiting has a finite limit');
+  assert.equal(result.deepCoverage.documentObservation.visibilityState,'hidden');
+}
+{
+  const f=rootPagingFixture();f.context.document.visibilityState='hidden';
+  let result=await bridgeRead(f);f.state.now+=10000;
+  result=await bridgeRead(f,savedProgress(result));
+  f.context.document.visibilityState='visible';f.state.visible=2;f.state.now+=10000;
+  result=await bridgeRead(f,savedProgress(result));
+  assert.equal(result.deepCoverage.rootScrollProgress.lastObservation.state,'new_root_ids_observed');
+  assert.equal(result.deepCoverage.rootScrollProgress.stalledRounds,0);
+  assert.equal(result.deepCoverage.explicitEnd,false);
+}
+
 // A new document can progressively render parents which are all in history.
 // That is page-loading progress, without discovering a new historical ID.
 {
