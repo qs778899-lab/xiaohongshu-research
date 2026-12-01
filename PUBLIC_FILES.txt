@@ -226,6 +226,8 @@ scripts/test_window_restore.mjs
 scripts/xhs_user_search.py
 scripts/xhs_pipeline_visibility.py
 scripts/test_pipeline_visibility.py
+scripts/xhs_rendered_media_recovery.py
+scripts/test_rendered_media_recovery.py
 scripts/test_window_mode.py
 scripts/test_window_mode.mjs
 scripts/xhs_user_search.mjs
