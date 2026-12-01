@@ -219,3 +219,7 @@ scripts/test_tab_diagnostics.mjs
 scripts/test_tab_diagnostics.py
 scripts/xhs_tab_diagnostics.mjs
 scripts/xhs_tab_diagnostics.py
+scripts/xhs_window_restore.py
+scripts/xhs_window_restore.mjs
+scripts/test_window_restore.py
+scripts/test_window_restore.mjs
