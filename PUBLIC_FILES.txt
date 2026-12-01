@@ -233,3 +233,5 @@ scripts/test_window_mode.mjs
 scripts/xhs_user_search.mjs
 scripts/test_user_search.py
 scripts/test_user_search.mjs
+scripts/xhs_user_cursor.py
+scripts/test_user_cursor.py
