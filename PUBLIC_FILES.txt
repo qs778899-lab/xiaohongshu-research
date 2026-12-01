@@ -223,3 +223,7 @@ scripts/xhs_window_restore.py
 scripts/xhs_window_restore.mjs
 scripts/test_window_restore.py
 scripts/test_window_restore.mjs
+scripts/xhs_user_search.py
+scripts/xhs_user_search.mjs
+scripts/test_user_search.py
+scripts/test_user_search.mjs
