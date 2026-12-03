@@ -64,6 +64,10 @@ def restore(project,name,task_id,driver=None):
                     grant=check_pointer(b['manual_tab_revalidation'])
                     cap_ref=check_pointer(grant['probe'])['capture']
                     if check_pointer(cap_ref).get('url')==target:source=cap_ref
+                elif b.get('binding_kind')==nr.MANUAL_FORK_KIND and b.get('web_parent_authorization'):
+                    # Owned children retain their complete manual parent authority.
+                    # The archived exact-URL, same-account capture is required below.
+                    nr.fork_authority(p,b,keys)
                 else:
                     pointer=b.get('current_page_revalidation',{})
                     grant,_=nr.read_json(pointer.get('file'),pointer.get('sha256'))

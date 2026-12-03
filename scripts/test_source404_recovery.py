@@ -214,4 +214,68 @@ class ManualTests(unittest.TestCase):
             (self.p.path/'native-sources'/hashlib.sha256(raw).hexdigest()).write_bytes(raw)
         self.restore();self.assertEqual(self.driver.calls.count('navigate'),1);self.unchanged()
 
+class ManualForkTests(unittest.TestCase):
+    def setUp(self):
+        # Import lazily: the real manual-fork fixture also uses this module.
+        import test_manual_binding_fork as fork_fixture
+        self.fixture=fork_fixture.Tests(methodName='runTest');self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups);self.fixture.fork()
+        self.p=self.fixture.f.p;self.name='independent';self.driver=Driver()
+        self.task=self.fixture.f.task;self.tasks=self.fixture.f.tasks
+        self.parent_before=bridge.binding_path(self.p.path,self.fixture.f.name).read_bytes()
+        b=bridge.load_binding(self.p.path,self.name)
+        self.target='https://www.xiaohongshu.com/explore/'+'4'*24+'?xsec_token=synthetic'
+        b.update(state='blocked',last_error={'code':'SCOPE_CHANGED','at':xp.legacy.now()})
+        b['tabs']['detail'].update(last_url=self.target,verified_at=xp.legacy.now(),
+                                    navigation_intent={'url':BAD_URL})
+        bridge.save_binding(self.p.path,self.name,b);self.before=copy.deepcopy(b)
+        raw=json.dumps({'stage':'body','url':self.target,'uid':b['account_uid'],
+                        'title':'Synthetic archived note','body':'Original narrative.'}).encode()
+        directory=self.p.path/'bridge/raw';directory.mkdir(exist_ok=True)
+        self.source=directory/(hashlib.sha256(raw).hexdigest()+'.json');self.source.write_bytes(raw)
+        sleeper=patch.object(helper.time,'sleep');sleeper.start();self.addCleanup(sleeper.stop)
+    def restore(self):return helper.restore(self.p.path,self.name,self.task,self.driver)
+    def unchanged(self):
+        self.fixture.f.unchanged()
+        self.assertEqual(bridge.binding_path(self.p.path,self.fixture.f.name).read_bytes(),self.parent_before)
+    def test_owned_manual_child_uses_parent_grant_and_one_navigation(self):
+        result=self.restore();self.unchanged()
+        self.assertEqual(self.driver.calls,['metadata','identity','lease_status','navigate','metadata','identity'])
+        self.assertEqual(bridge.load_binding(self.p.path,self.name)['state'],'ready')
+        self.assertEqual(set(result['held_tasks']),set(self.tasks))
+        for task in self.tasks:self.assertTrue(self.p.task(task)['payload']['bridge']['fault']['hold'])
+    def test_changed_parent_grant_fails_before_browser(self):
+        pointer=self.fixture.parent['manual_tab_revalidation']
+        path=Path(pointer['file']);path.write_bytes(path.read_bytes()+b' ')
+        with self.assertRaises(xp.legacy.ResearchError):self.restore()
+        self.assertEqual(self.driver.calls,[])
+    def test_missing_archived_source_fails_before_browser(self):
+        self.source.unlink()
+        with self.assertRaisesRegex(bridge.BridgeError,'RESTORE_SOURCE'):self.restore()
+        self.assertEqual(self.driver.calls,[]);self.unchanged()
+    def test_other_account_archived_source_fails_before_browser(self):
+        value=json.loads(self.source.read_text());self.source.unlink();value['uid']='8'*24
+        raw=json.dumps(value).encode();self.source.with_name(hashlib.sha256(raw).hexdigest()+'.json').write_bytes(raw)
+        with self.assertRaisesRegex(bridge.BridgeError,'RESTORE_SOURCE'):self.restore()
+        self.assertEqual(self.driver.calls,[]);self.unchanged()
+    def test_new_stop_fails_before_browser(self):
+        path=identity.guard_directory(self.fixture.f.keys[0])/'STOP.json'
+        path.write_bytes(path.read_bytes()+b' ')
+        with self.assertRaises(xp.legacy.ResearchError):self.restore()
+        self.assertEqual(self.driver.calls,[])
+    def test_identity_mismatch_never_navigates(self):
+        self.driver.fail='uid'
+        with self.assertRaisesRegex(bridge.BridgeError,'SAME_ACCOUNT'):self.restore()
+        self.assertNotIn('navigate',self.driver.calls);self.unchanged()
+    def test_nonexact_home_never_navigates(self):
+        self.driver.fail='other_url'
+        with self.assertRaisesRegex(bridge.BridgeError,'EXACT_HOME'):self.restore()
+        self.assertEqual(self.driver.calls,['metadata']);self.unchanged()
+    def test_uncertain_navigation_is_consumed_once(self):
+        self.driver.fail='unknown'
+        with self.assertRaises(bridge.BridgeError):self.restore()
+        with self.assertRaises(bridge.BridgeError):self.restore()
+        self.assertEqual(self.driver.calls.count('navigate'),1);self.unchanged()
+
+
 if __name__=='__main__':unittest.main()
