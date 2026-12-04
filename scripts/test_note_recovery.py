@@ -191,8 +191,12 @@ class RecoveryTests(unittest.TestCase):
             path=identity.guard_directory(key)/'STOP.json'
             data=json.loads(path.read_text());data['reason']=rendered_reason
             path.write_text(json.dumps(data,ensure_ascii=False,indent=2))
+            self.stops[key]=path.read_bytes()
         stops=nr.current_stops(self.keys)
         self.assertEqual(set(stops),set(self.keys))
+        self.run_attest();self.bridge_allowed();self.assert_stops_unchanged()
+        with self.assertRaises(xp.legacy.StopRun):
+            with identity.account_lease(PROFILE,UID):pass
         for bad in [
             {'reason':'HTTP access/login/verification/rate restriction: 461','channel':'bridge','credential_free':True},
             {'reason':'ACCESS_STOP: api/sns 461 limit','channel':'bridge','credential_free':True},

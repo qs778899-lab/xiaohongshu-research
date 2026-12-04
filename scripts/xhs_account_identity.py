@@ -86,7 +86,7 @@ def guard_directory(key):
 def check_stops(keys, web_stop_exceptions=None, web_note_recovery=None):
     note_exceptions={}
     if web_note_recovery:
-        from xhs_note_recovery import web_exceptions
+        from xhs_note_recovery import is_recoverable_bridge_stop, web_exceptions
         note_exceptions=web_exceptions(web_note_recovery["project"],web_note_recovery["binding"],keys)
     for key in keys:
         path=guard_directory(key) / "STOP.json"
@@ -94,7 +94,7 @@ def check_stops(keys, web_stop_exceptions=None, web_note_recovery=None):
             raw=path.read_bytes()
             if (web_stop_exceptions or {}).get(key)==hashlib.sha256(raw).hexdigest() and legacy.read_json(path,{}).get('reason')=='Public media access restriction: HTTP_403':
                 continue
-            if note_exceptions.get(key)==hashlib.sha256(raw).hexdigest() and legacy.read_json(path,{}).get('reason')=='Observed browser login/verification/access restriction':
+            if note_exceptions.get(key)==hashlib.sha256(raw).hexdigest() and is_recoverable_bridge_stop(legacy.read_json(path,{})):
                 continue
             raise legacy.StopRun("Shared account STOP remains active; bridge cannot clear it")
 
