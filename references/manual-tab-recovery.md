@@ -21,6 +21,14 @@ xhs_manual_tab_recovery.py diagnose-active --project P --binding OLD --authoriza
 
 ## 流程与边界
 
+### 只选中已观察的研究标签，不前置窗口
+
+用户已授权自主选择原研究标签，但原配置当前选中其他页面时，可用 `xhs_select_observed_tab.py --project P --binding B --metadata OBS --metadata-sha SHA --tab-id N --authorization "实际既有授权"`。OBS须为同配置真实取得并保存的原生标签元数据，明确包含原生tabId、windowId、完整地址；不得猜ID或使用别的配置。
+
+该入口只核精确目标并选中一个既有公开小红书研究标签，保留账号锁、全部STOP和原绑定。它不请求窗口焦点，不导航、不建页、不读正文、不解验证码，也不恢复采集。成功后仍按原inspect、搜索与正常正文探针、实际审读和attest流程核验。
+
+出现 `MANAGED_RESOURCE_CONFLICT` 时，不换接口强行操作：先保留现场，仅结束本任务拥有且已经停止的旧连接，确认原标签仍在，再取得新的只读观察。释放原生用户页连接与清理自有临时页须区分：后者可能关闭临时页，先保留原始入口和任务断点。不能结束其他任务的会话、关闭用户浏览器、删除STOP或用旧观察盲目重放。每份观察只允许一次选择尝试，未确认结果先读状态；相同观察的重复调用会拒绝。
+
 1. 从已授权的窗口元数据取得精确 tabId、windowId、URL。`inspect` 在操作前后验证该标签、原配置及公开账号 UID；未明确选择标签时不能自动使用浏览器中的第一个页面。
 2. 首页（不含 `?source=404`）与公开作者主页（`/user/profile/<24位十六进制>`）均仅用于确认同账号身份，不作为搜索或正文可采集证明，也不能跳过后续校验；`probe-search` 最多打开一个已有查询；`probe-note` 仅打开该真实结果卡片中的一个正常研究帖（含 `/user/profile/<uid>/<noteId>` 规范化路径）。原受限帖排除。三步均不等于恢复采集。
 3. Codex 或 Gemini 实际读完正常帖的标题、正文和作者后，提供带来源哈希的回执（`reader` 为 `codex` 或 `gemini`），`attest` 建立新的仅网页绑定。原绑定、失败现场和 STOP 原字节保留；API 和媒体下载限制不解除。旧验证码标签不再存在不等于验证码已解决。

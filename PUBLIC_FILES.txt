@@ -238,3 +238,7 @@ scripts/xhs_window_restore.mjs
 scripts/xhs_window_restore.py
 scripts/test_window_restore.mjs
 scripts/test_window_restore.py
+scripts/xhs_select_observed_tab.py
+scripts/xhs_select_observed_tab.mjs
+scripts/test_select_observed_tab.py
+scripts/test_select_observed_tab.mjs
