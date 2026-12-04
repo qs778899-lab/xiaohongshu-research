@@ -216,3 +216,7 @@ scripts/xhs_rounds.py
 scripts/xhs_search.py
 scripts/xhs_search_ab.py
 scripts/xhs_source404_recovery.py
+scripts/xhs_select_observed_tab.py
+scripts/xhs_select_observed_tab.mjs
+scripts/test_select_observed_tab.py
+scripts/test_select_observed_tab.mjs
