@@ -185,5 +185,26 @@ class RecoveryTests(unittest.TestCase):
         normal['observed_at']='2000-01-01T00:00:00+00:00'
         with self.assertRaisesRegex(bridge.BridgeError,'RECOVERY_NORMAL_OBSERVATION_NOT_NEWER'):
             nr.validate_normal(self.binding,json.loads(self.target.read_text()),normal,record['stops'])
+    def test_rendered_webpage_access_stop_is_recoverable_while_unrelated_stays_blocked(self):
+        rendered_reason='ACCESS_STOP: original same-account rendered webpage requires App QR identity verification; method=rendered_dom'
+        for key in self.keys:
+            path=identity.guard_directory(key)/'STOP.json'
+            data=json.loads(path.read_text());data['reason']=rendered_reason
+            path.write_text(json.dumps(data,ensure_ascii=False,indent=2))
+        stops=nr.current_stops(self.keys)
+        self.assertEqual(set(stops),set(self.keys))
+        for bad in [
+            {'reason':'HTTP access/login/verification/rate restriction: 461','channel':'bridge','credential_free':True},
+            {'reason':'ACCESS_STOP: api/sns 461 limit','channel':'bridge','credential_free':True},
+            {'reason':'ACCESS_STOP: unrelated custom hold','channel':'bridge','credential_free':True},
+            {'reason':rendered_reason,'channel':'api','credential_free':True},
+            {'reason':rendered_reason,'channel':'bridge','credential_free':False},
+        ]:
+            self.assertFalse(nr.is_recoverable_bridge_stop(bad),bad)
+        bad_path=identity.guard_directory(self.keys[0])/'STOP.json'
+        bad_data=json.loads(bad_path.read_text());bad_data['reason']='HTTP access/login/verification/rate restriction: 461'
+        bad_path.write_text(json.dumps(bad_data))
+        with self.assertRaisesRegex(bridge.BridgeError,'RECOVERY_UNRELATED_ACCOUNT_STOP'):
+            nr.current_stops(self.keys)
 
 if __name__=='__main__':unittest.main()

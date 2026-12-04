@@ -64,8 +64,7 @@ def historical_direct_authority(p,b,keys):
         archive=Path(stop['archive']);archive=archive if archive.is_absolute() else p.path/archive
         require(archive.resolve().is_relative_to(p.path.resolve()),'CURRENT_AUTHORITY_ARCHIVE_OUTSIDE_PROJECT')
         value,_=nr.read_json(archive,stop['sha256'])
-        require(value.get('reason')==nr.STOP_REASON and value.get('channel')=='bridge' and value.get('credential_free') is True,
-                'RECOVERY_UNRELATED_ACCOUNT_STOP')
+        require(nr.is_recoverable_bridge_stop(value),'RECOVERY_UNRELATED_ACCOUNT_STOP')
         require(value.get('at')==stop.get('at'),'CURRENT_HISTORICAL_STOP_TIME_CHANGED')
         historical[key]={'file':stop['file'],'sha256':stop['sha256'],'at':value.get('at')}
     nr.stop_binding(historical,ctx);nr.validate_normal(b,target,sources['normal'],historical)

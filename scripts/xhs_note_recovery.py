@@ -86,13 +86,24 @@ def locked_stops(profile,uid):
                 for key in acquired:identity.legacy._ACCOUNT_LOCKS.pop(key,None)
 
 
+def is_recoverable_bridge_stop(value):
+    if not isinstance(value,dict):return False
+    if value.get('channel')!='bridge' or value.get('credential_free') is not True:return False
+    reason=value.get('reason')
+    if not isinstance(reason,str) or not reason.strip():return False
+    if reason==STOP_REASON:return True
+    lower=reason.lower()
+    return (lower.startswith('access_stop:')
+            and any(tok in lower for tok in ('rendered webpage','verification','login','access restriction'))
+            and not any(tok in lower for tok in ('http ','461','api/sns','cookie')))
+
+
 def current_stops(keys):
     result={}
     for key in keys:
         path=identity.guard_directory(key)/'STOP.json'
         value,sha=read_json(path)
-        require(value.get('reason')==STOP_REASON and value.get('channel')=='bridge' and value.get('credential_free') is True,
-                'RECOVERY_UNRELATED_ACCOUNT_STOP')
+        require(is_recoverable_bridge_stop(value),'RECOVERY_UNRELATED_ACCOUNT_STOP')
         result[key]={'file':str(path),'sha256':sha,'at':value.get('at')}
     require(result,'RECOVERY_EXACT_STOP_SET_REQUIRED');return result
 

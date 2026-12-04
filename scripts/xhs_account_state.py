@@ -78,8 +78,7 @@ def archive_guards(binding_file, source):
         value = manual.check_pointer(ref)
         raw = original_stop_bytes(value, Path(ref['file']).read_bytes(), old['sha256'])
         require(value.get('at') == old['at'], 'STATE_ARCHIVE_STOP_CHANGED')
-        require(value.get('reason') == manual.nr.STOP_REASON and value.get('channel') == 'bridge'
-                and value.get('credential_free') is True, 'STATE_ARCHIVE_KIND_CHANGED')
+        require(manual.nr.is_recoverable_bridge_stop(value), 'STATE_ARCHIVE_KIND_CHANGED')
         records[key] = raw
     return {'uid': b['account_uid'], 'uid_key': uid_key, 'profile_key': b['profile_guard_key'],
             'guards': records, 'binding': str(binding_file), 'binding_sha256': sha(binding_file.read_bytes())}
