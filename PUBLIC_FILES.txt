@@ -253,3 +253,8 @@ scripts/xhs_background_question_driver.mjs
 scripts/xhs_background_question_dom.mjs
 scripts/test_background_question.py
 scripts/test_background_question_dom.py
+scripts/xhs_loaded_image.py
+scripts/xhs_loaded_image_dom.mjs
+scripts/xhs_loaded_image_driver.mjs
+scripts/test_loaded_image_dom.py
+references/loaded-images.md
