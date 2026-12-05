@@ -1659,6 +1659,32 @@ def comment_scope_source(project,h,note):
     return value
 
 
+def hidden_root_render_dependency(project,task_id,payload):
+    """Recognise an observed hidden-render wait without inventing a root fault."""
+    state=payload.get('bridge',{});note=payload.get('target')
+    if state.get('fault') or state.get('collection_end'):return None
+    source=state.get('last_snapshot','');h=Path(source).stem
+    if source!=str(project.path/'bridge'/'raw'/(h+'.json')) or h not in state.get('hashes',[]):return None
+    raw=comment_scope_source(project,h,note);coverage=raw.get('deepCoverage',{})
+    observed=coverage.get('documentObservation',{});scroll=coverage.get('rootScrollProgress',{})
+    pending=scroll.get('pendingIntent');checkpoint=coverage.get('checkpoint',{})
+    if (coverage.get('rootPaginationState')!='pending' or coverage.get('explicitEnd') is not False
+            or checkpoint.get('reason')!='root_hidden_render_pending'
+            or observed.get('visibilityState')!='hidden' or not isinstance(pending,dict)
+            or scroll.get('noteId')!=note or scroll.get('state')!='waiting_for_render'
+            or scroll.get('lastObservation',{}).get('state')!='hidden_document_render_pending'
+            or pending.get('state')!='scroll_submitted'):return None
+    origin=observed.get('timeOrigin');at=observed.get('observedAt');submitted=pending.get('submittedAt')
+    wait=pending.get('minimumWaitMs')
+    if (any(type(v) not in {int,float} or not math.isfinite(v)
+            for v in (origin,at,submitted,wait)) or origin<=0 or submitted<origin or wait<0
+            or at<submitted+wait or origin!=scroll.get('documentTimeOrigin')
+            or origin!=pending.get('documentTimeOrigin') or checkpoint.get('at')!=at):return None
+    # Timestamps and repeated snapshot hashes are not new authority. The
+    # existing scope ID remains stable while the known parent set is unchanged.
+    return {'task_id':task_id,'fault':{},'blocked_dependency':'root_hidden_render_pending'}
+
+
 def discovered_reply_context(project,task):
     """Derive an existing-parent allowlist from immutable root acquisitions."""
     p=task['payload'];fault=p.get('bridge',{}).get('fault')
@@ -1668,13 +1694,17 @@ def discovered_reply_context(project,task):
     roots=[];sources=[];parents=[]
     for row in project.db.execute("SELECT id,status,payload FROM tasks WHERE kind='native' AND json_extract(payload,'$.stage')='roots' AND json_extract(payload,'$.target')=?",(p['target'],)):
         payload=json.loads(row['payload']);bridge=payload.get('bridge',{});parent_fault=bridge.get('fault',{})
-        if (row['status']!='pending' or bridge.get('collection_end') or
-                parent_fault.get('code')!='COMMENT_PAGINATION_STALLED' or not parent_fault.get('hold')):continue
-        h=parent_fault.get('source_sha256')
-        if h not in bridge.get('hashes',[]):continue
-        raw=comment_scope_source(project,h,p['target'])
-        if raw.get('deepCoverage',{}).get('rootPaginationState')!='stalled' or raw.get('deepCoverage',{}).get('explicitEnd') is True:continue
-        parents.append({'task_id':row['id'],'fault':json.loads(xp.dumps(parent_fault))})
+        if row['status']!='pending' or bridge.get('collection_end'):continue
+        if parent_fault.get('code')=='COMMENT_PAGINATION_STALLED' and parent_fault.get('hold'):
+            h=parent_fault.get('source_sha256')
+            if h not in bridge.get('hashes',[]):continue
+            raw=comment_scope_source(project,h,p['target'])
+            if raw.get('deepCoverage',{}).get('rootPaginationState')!='stalled' or raw.get('deepCoverage',{}).get('explicitEnd') is True:continue
+            parent={'task_id':row['id'],'fault':json.loads(xp.dumps(parent_fault))}
+        else:
+            parent=hidden_root_render_dependency(project,row['id'],payload)
+            if not parent:continue
+        parents.append(parent)
         for source_hash in bridge.get('hashes',[]):
             raw=comment_scope_source(project,source_hash,p['target'])
             if source_hash not in sources:sources.append(source_hash)
@@ -1797,6 +1827,10 @@ def verify_discovered_replies(project,b,driver,task,basis,context):
         task=project.task(task['id']);pr=task['payload'].setdefault('bridge',{})
         context=discovered_reply_context(project,task)
         if not context:raise BridgeError('DISCOVERED_REPLY_DEPENDENCY_REQUIRED')
+        # A stopped account or stale webpage grant must fail before reserving
+        # a collection attempt. The normal lease is still checked again for
+        # each actual observation; this preflight never operates the browser.
+        with lease(project.path,b):pass
         version=hashlib.sha256(b''.join(Path(__file__).with_name(n).read_bytes() for n in
             ('xhs_bridge.py','xhs_bridge_driver.mjs','deep_comments.mjs'))).hexdigest()
         probe=xp.digest({'collector':version,'scope':context['scopeId']})

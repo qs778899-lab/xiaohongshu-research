@@ -271,7 +271,7 @@ class CommentPaginationStall(unittest.TestCase):
             with self.assertRaisesRegex(b.BridgeError,'SHARED_STOP'):
                 b.verify_local_fix(self.p.path,'test',sibling,'Account lease remains mandatory')
             collect.assert_not_called()
-        child=self.p.task(sibling)['payload']['bridge'];self.assertNotIn('discovered_reply_scope',child)
+        child=self.p.task(sibling)['payload'].get('bridge',{});self.assertNotIn('discovered_reply_scope',child)
         self.assertEqual(self.c.progress()['fault'],root_fault)
 
     def test_progress_with_no_remaining_control_keeps_an_explicit_gap(self):
@@ -472,6 +472,148 @@ class CommentPaginationStall(unittest.TestCase):
         self.assertTrue(result['repair_verified']);self.assertTrue(result['requires_codex_review'])
         self.assertEqual(self.p.task(tid)['status'],'pending')
         self.assertNotIn('fault',self.p.task(tid)['payload']['bridge'])
+
+
+class HiddenRootReplyDependency(unittest.TestCase):
+    """Known replies can advance while an observed hidden root wait stays open."""
+    def setUp(self):
+        self.base=CommentPaginationStall();self.base.setUp()
+        self.p=self.base.p;self.root=self.base.c.f.tid
+        task=self.p.task(self.root);task['payload']['stage']='roots'
+        task['payload']['bridge'].pop('fault',None)
+        self.p.db.execute('UPDATE tasks SET payload=? WHERE id=?',(xp.dumps(task['payload']),self.root));self.p.db.commit()
+        self.pending=copy.deepcopy(self.base.stalled)
+        self.pending['deepCoverage'].update(rootPaginationState='pending',explicitEnd=False,
+            checkpoint={'reason':'root_hidden_render_pending','at':3000,'requestedWaitMs':1000},
+            documentObservation={'visibilityState':'hidden','timeOrigin':1000,'observedAt':3000},
+            rootScrollProgress={'noteId':fixture.NOTE,'documentTimeOrigin':1000,'state':'waiting_for_render',
+                'lastObservation':{'state':'hidden_document_render_pending'},
+                'pendingIntent':{'state':'scroll_submitted','submittedAt':2000,'minimumWaitMs':400,
+                    'documentTimeOrigin':1000}})
+        self.capture=b.store_capture(self.p,self.p.task(self.root),self.pending)
+        self.reply=self.base.import_stage('replies')
+
+    def tearDown(self):self.base.tearDown()
+
+    def invoke(self,values,state='visible_controls_pending'):
+        values=iter(values);markers=[]
+        def collect(db,binding,driver,task,*,discovered_reply_probe=None,**kw):
+            markers.append(copy.deepcopy(discovered_reply_probe));value=copy.deepcopy(next(values))
+            value['deepCoverage']['discoveredReplyScope']={**discovered_reply_probe,'state':state,
+                'parentPaginationAttempted':False,'rootScrollsSubmitted':0}
+            return b.store_capture(db,task,value)
+        with patch.object(b,'collect_one',collect):
+            result=b.verify_local_fix(self.p.path,'test',self.reply,'Continue only already observed parents')
+        return result,markers
+
+    def changed(self,parent=ROOT):
+        value=copy.deepcopy(self.pending)
+        value['results'].append({'commentId':REPLY,'parentCommentId':parent,'authorId':'6'*24,
+            'is_reply':True,'text':'Newly rendered child text'})
+        return value
+
+    def test_context_is_source_bound_and_neither_faults_nor_completes_root(self):
+        before=copy.deepcopy(self.p.task(self.root))
+        context=b.discovered_reply_context(self.p,self.p.task(self.reply))
+        self.assertEqual(context['rootIds'],[ROOT]);self.assertEqual(context['maxRootScrolls'],0)
+        self.assertEqual(context['parentFaults'],[{'task_id':self.root,'fault':{},
+            'blocked_dependency':'root_hidden_render_pending'}])
+        self.assertIn(Path(self.capture['snapshot']).stem,context['sourceHashes'])
+        self.assertEqual(self.p.task(self.root),before)
+
+    def test_real_child_progress_preserves_every_root_field_and_pending_status(self):
+        before=copy.deepcopy(self.p.task(self.root))
+        result,markers=self.invoke([self.changed()])
+        self.assertTrue(result['repair_verified']);self.assertFalse(result['parent_repair_verified'])
+        self.assertEqual(len(markers),1);self.assertEqual(markers[0]['maxRootScrolls'],0)
+        self.assertEqual(self.p.task(self.root),before)
+        child=self.p.task(self.reply)['payload']['bridge']
+        self.assertNotIn('fault',child);self.assertFalse(child['collection_end'])
+        self.assertEqual(child['discovered_reply_scope']['state'],'verified')
+
+    def test_time_only_snapshots_do_not_create_another_probe_allowance(self):
+        result,markers=self.invoke([self.pending,self.pending])
+        self.assertFalse(result['repair_verified']);self.assertEqual(len(markers),2)
+        later=copy.deepcopy(self.pending)
+        later['deepCoverage']['documentObservation']['observedAt']=4000
+        later['deepCoverage']['checkpoint']['at']=4000
+        b.store_capture(self.p,self.p.task(self.root),later)
+        with patch.object(b,'collect_one') as collect:
+            with self.assertRaisesRegex(b.BridgeError,'REPAIR_PROBE_ALREADY_USED'):
+                b.verify_local_fix(self.p.path,'test',self.reply,'A newer timestamp is not a new scope')
+            collect.assert_not_called()
+        self.assertNotIn('fault',self.p.task(self.root)['payload']['bridge'])
+
+    def test_unproven_pending_variants_do_not_authorise_an_independent_reply_read(self):
+        for kind in ['checkpoint','visible','origin','intent_origin','intent','intent_state',
+                     'not_yet_waited','clock','nonfinite','boolean','wrong_note','observation','scroll_state','end']:
+            with self.subTest(kind=kind):
+                value=copy.deepcopy(self.pending);cov=value['deepCoverage'];scroll=cov['rootScrollProgress']
+                if kind=='checkpoint':cov['checkpoint']['reason']='some_other_wait'
+                elif kind=='visible':cov['documentObservation']['visibilityState']='visible'
+                elif kind=='origin':scroll['documentTimeOrigin']=999
+                elif kind=='intent_origin':scroll['pendingIntent']['documentTimeOrigin']=999
+                elif kind=='intent':scroll['pendingIntent']=None
+                elif kind=='intent_state':scroll['pendingIntent']['state']='unknown'
+                elif kind=='not_yet_waited':scroll['pendingIntent']['minimumWaitMs']=2000
+                elif kind=='clock':cov['checkpoint']['at']=2999
+                elif kind=='nonfinite':scroll['pendingIntent']['minimumWaitMs']=float('inf')
+                elif kind=='boolean':cov['documentObservation']['timeOrigin']=True
+                elif kind=='wrong_note':scroll['noteId']='8'*24
+                elif kind=='observation':scroll['lastObservation']['state']='waiting'
+                elif kind=='scroll_state':scroll['state']='ready'
+                else:cov.update(rootPaginationState='complete',explicitEnd=True)
+                b.store_capture(self.p,self.p.task(self.root),value)
+                self.assertIsNone(b.discovered_reply_context(self.p,self.p.task(self.reply)))
+
+    def test_existing_root_or_reply_failure_is_not_relabelled_as_hidden_wait(self):
+        for target in [self.root,self.reply]:
+            with self.subTest(target=target):
+                b.hold_task(self.p,target,'DEEP_READ_FAILED')
+                self.assertIsNone(b.discovered_reply_context(self.p,self.p.task(self.reply)))
+                self.assertEqual(self.p.task(target)['payload']['bridge']['fault']['code'],'DEEP_READ_FAILED')
+                task=self.p.task(target);task['payload']['bridge'].pop('fault')
+                self.p.db.execute('UPDATE tasks SET payload=? WHERE id=?',(xp.dumps(task['payload']),target));self.p.db.commit()
+
+    def test_missing_or_changed_root_source_stops_before_collection(self):
+        source=Path(self.capture['snapshot']);source.write_text('{}')
+        with patch.object(b,'collect_one') as collect:
+            with self.assertRaisesRegex(b.BridgeError,'IMMUTABLE_SOURCE_CHANGED'):
+                b.verify_local_fix(self.p.path,'test',self.reply,'Do not trust changed parent evidence')
+            collect.assert_not_called()
+
+    def test_account_stop_still_prevents_the_independent_child_read(self):
+        before=copy.deepcopy(self.p.task(self.root))
+        with patch.object(b,'lease',side_effect=b.BridgeError('SHARED_STOP')),patch.object(b,'collect_one') as collect:
+            with self.assertRaisesRegex(b.BridgeError,'SHARED_STOP'):
+                b.verify_local_fix(self.p.path,'test',self.reply,'Account protection remains required')
+            collect.assert_not_called()
+        self.assertEqual(self.p.task(self.root),before)
+        self.assertNotIn('repair_probes',self.p.task(self.reply)['payload'].get('bridge',{}))
+
+    def test_guard_preflight_failure_does_not_consume_a_browser_collection_attempt(self):
+        with patch.object(b,'lease',side_effect=b.BridgeError('SHARED_STOP')),patch.object(b,'collect_one') as collect:
+            with self.assertRaisesRegex(b.BridgeError,'SHARED_STOP'):
+                b.verify_local_fix(self.p.path,'test',self.reply,'No browser action while the guard rejects')
+            collect.assert_not_called()
+        self.assertNotIn('repair_probes',self.p.task(self.reply)['payload'].get('bridge',{}))
+        result,markers=self.invoke([self.changed()])
+        self.assertTrue(result['repair_verified']);self.assertEqual(len(markers),1)
+
+    def test_unknown_parent_does_not_expand_the_immutable_allowlist(self):
+        value=self.changed(parent='8'*24)
+        result,markers=self.invoke([value,value])
+        self.assertFalse(result['repair_verified']);self.assertEqual(len(markers),2)
+        self.assertEqual(markers[0]['rootIds'],[ROOT])
+        self.assertNotIn('discovered_reply_scope',self.p.task(self.reply)['payload']['bridge'])
+
+    def test_finished_known_parent_pass_keeps_root_and_media_gaps(self):
+        before=copy.deepcopy(self.p.task(self.root))
+        result,_=self.invoke([self.changed()],state='known_parent_visit_pass_finished')
+        self.assertTrue(result['repair_verified']);self.assertEqual(self.p.task(self.root),before)
+        child=self.p.task(self.reply)['payload']['bridge']
+        self.assertEqual(child['discovered_reply_gap']['reason'],'known_parent_visit_pass_finished')
+        self.assertFalse(child['collection_end']);self.assertEqual(self.p.task(self.reply)['status'],'pending')
 
 
 if __name__=='__main__':unittest.main()
