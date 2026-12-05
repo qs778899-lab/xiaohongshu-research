@@ -65,5 +65,11 @@ class LoadedImageTests(unittest.TestCase):
         r=self.page.evaluate('o=>{const GUARD=()=>({error:"ACCOUNT_MISMATCH"});'+source+';return loadedImageDom(o)}',self.opts)
         self.assertEqual(r,{'error':'ACCOUNT_MISMATCH'})
 
+    def test_inventory_is_not_a_pixel_review(self):
+        r=self.run_image(inspectOnly=True)
+        self.assertTrue(r['inventoryOnly']);self.assertFalse(r['visualReviewPerformed'])
+        self.assertNotIn('pngDataUrl',r)
+        self.assertEqual(r['imageObservations'][0]['url'],self.opts['imageUrl'])
+
 
 if __name__=='__main__':unittest.main()

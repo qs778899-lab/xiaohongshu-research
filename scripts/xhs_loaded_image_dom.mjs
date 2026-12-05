@@ -22,6 +22,16 @@ export function loadedImageDom(o) {
     if(items.length!==1)return {error:'LOADED_IMAGE_COMMENT_NOT_UNIQUE'};
     scope=items[0];
   }
+  if(o.inspectOnly===true) {
+    const images=[...scope.querySelectorAll(o.kind==='body'?'.swiper img,.swiper-slide img':'img')]
+      .map(e=>({url:e.currentSrc||e.src||'',classes:String(e.className),width:e.naturalWidth,
+        height:e.naturalHeight,complete:e.complete,
+        inlineEmoji:e.classList.contains('note-content-emoji'),
+        avatar:!!e.closest('.author,.avatar,.avatar-item')||e.classList.contains('avatar-item')}));
+    return {url:checked.url,uid:checked.uid,noteId:o.noteId,commentId:o.commentId||null,kind:o.kind,
+      imageObservations:images,documentTimeOrigin:performance.timeOrigin,readOnly:true,
+      foregroundRequested:false,networkRequested:false,visualReviewPerformed:false,inventoryOnly:true};
+  }
   let observed;
   try{observed=new URL(o.imageUrl);}catch{return {error:'LOADED_IMAGE_OBSERVED_URL_REQUIRED'};}
   if(observed.protocol!=='https:'||!/(?:^|\.)xhscdn\.com$/.test(observed.hostname)||

@@ -24,7 +24,7 @@ export async function run(c) {
   const tab=nativeTabs[0],before=await native('windows.get',[tab.windowId,{populate:false}]);
   if(tab.url!==target.url||typeof tab.active!=='boolean'||typeof before.focused!=='boolean')
     throw Error('LOADED_IMAGE_NATIVE_TARGET_UNCONFIRMED');
-  const o={uid:c.uid,noteId:c.noteId,kind:c.kind,commentId:c.commentId,imageUrl:c.imageUrl,
+  const o={uid:c.uid,noteId:c.noteId,kind:c.kind,commentId:c.commentId,imageUrl:c.imageUrl,inspectOnly:c.inspectOnly,
     stage:'body',backgroundText:true,expectedPath:'/explore/'+c.noteId,guardOnly:true};
   const guard=`(${inspectDom.toString()})`;
   const dom=loadedImageDom.toString().replaceAll('GUARD(o)',`${guard}(o)`);
