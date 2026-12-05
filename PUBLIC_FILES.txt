@@ -239,3 +239,5 @@ scripts/xhs_reading_visibility.py
 scripts/test_reading_visibility.py
 scripts/xhs_reading_visibility.mjs
 scripts/test_reading_visibility.mjs
+scripts/xhs_observed_search_recovery.py
+scripts/test_observed_search_recovery.py

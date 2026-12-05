@@ -168,3 +168,9 @@ xhs_project_tab.py --project P --parent-project SOURCE --binding CURRENT_PARENT 
 原用户标签失联或前台窗口不属于研究页，不等于需要用户新开标签。已有持续开页授权、有效的非派生 manual 网页凭据且 STOP 未变时，优先运行 `xhs_continue_background.py --project P --parent ORIGINAL --binding CHILD --intent STABLE_INTENT --authorization "实际已有授权"`。它组合已有 `fork-binding` 和 `text-mode background`：在原配置创建并核验独立研究标签，不读取、选择、导航或前置父用户标签，不请求 Chrome 应用或窗口焦点。
 
 固定 intent；原有消费记录、未知创建结果及失败接续边界不变。新标签仍须实际读取正常研究正文；首页准备成功不代表评论、媒体或查询完成。派生绑定再次丢失时用原 `recover`／精确角色恢复流程，不递归派生。凭据过期、新 STOP 或验证码不能用此入口绕过，再按相应恢复流程处理。文字采集不依赖窗口前置；截图及视频的可见性缺口独立保留。
+
+## 就绪检查耗尽后，原搜索页面实际恢复
+
+三次只读就绪检查均因 `CONTENT_LOADING / BACKGROUND_LAYOUT_UNSETTLED` 失败后，若 Codex 随后实际看见原窗口、原搜索的卡片恢复，可用 `xhs_observed_search_recovery.py --inspection ORIGINAL_INSPECTION --observation ACTUAL_OBSERVATION` 接续一次。观察须晚于全部失败，提供原 inspection 的文件/SHA、`reader=codex`、原账号/context/tab/page、准确 URL、带时区的 `observed_at`、具体 `summary`，并如实声明 `normal_search_visible / window_restored / no_access_warning=true`。
+
+入口在操作前持久化一次意图，重新核对原检查链、暂停、全部 STOP、同一目标及真实卡片，只读取原页，不导航、刷新、激活、创建标签或取消旧限制。失败不重放；访问限制更新共享 STOP。原错误和已读范围保留，成功仅产生搜索探针，仍须正常正文核验、Codex 实际审读及 `attest`，不自动解锁采集、标记任务完成或把观察声明当作患者证据。
