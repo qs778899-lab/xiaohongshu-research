@@ -247,3 +247,9 @@ scripts/test_public_comment_check.py
 scripts/xhs_public_comment_check.py
 scripts/test_background_route.py
 references/background-route.md
+references/background-questions.md
+scripts/xhs_background_question.py
+scripts/xhs_background_question_driver.mjs
+scripts/xhs_background_question_dom.mjs
+scripts/test_background_question.py
+scripts/test_background_question_dom.py
