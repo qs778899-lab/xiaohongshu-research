@@ -258,3 +258,7 @@ scripts/xhs_loaded_image_dom.mjs
 scripts/xhs_loaded_image_driver.mjs
 scripts/test_loaded_image_dom.py
 references/loaded-images.md
+references/background-carousel.md
+scripts/xhs_background_carousel.py
+scripts/test_background_carousel.py
+scripts/test_background_image_loading_dom.py

@@ -69,3 +69,62 @@ export function loadedImageDom(o) {
     readOnly:true,foregroundRequested:false,networkRequested:false,visualReviewPerformed:false,
     scope:'one_exact_already_decoded_image_not_carousel_or_comment_scan_completion'};
 }
+
+// Explicit companion for an already-selected original carousel image. The
+// ordinary pixel reader above remains read-only and never requests loading.
+export function backgroundImageLoadingDom(o) {
+  const checked=GUARD(o);if(checked.error)return checked;
+  if(o.kind!=='body'||!/^[a-f0-9]{24}$/.test(o.noteId||'')||
+      new URL(location.href).pathname!=='/explore/'+o.noteId)return {error:'BACKGROUND_IMAGE_NOTE_CHANGED'};
+  if(!['prepare','restore'].includes(o.action)||!/^[a-f0-9]{32}$/.test(o.token||''))
+    return {error:'BACKGROUND_IMAGE_ACTION_REQUIRED'};
+  if(performance.timeOrigin!==o.documentTimeOrigin)return {error:'BACKGROUND_IMAGE_DOCUMENT_CHANGED'};
+  let observed;try{observed=new URL(o.imageUrl);}catch{return {error:'BACKGROUND_IMAGE_URL_REQUIRED'};}
+  if(observed.protocol!=='https:'||!/(?:^|\.)xhscdn\.com$/.test(observed.hostname)||
+      observed.username||observed.password||observed.port)return {error:'BACKGROUND_IMAGE_URL_REQUIRED'};
+  const notes=[...document.querySelectorAll('.note-detail-mask')];
+  if(notes.length!==1)return {error:'BACKGROUND_IMAGE_SINGLE_NOTE_REQUIRED'};
+  const roots=[...notes[0].querySelectorAll('.note-slider')].filter(e=>e.getClientRects().length);
+  if(roots.length!==1)return {error:'BACKGROUND_IMAGE_CAROUSEL_REQUIRED'};
+  const slides=[...roots[0].querySelectorAll('.swiper-slide')];
+  const indexOf=e=>{const s=e.getAttribute('data-swiper-slide-index');return /^\d+$/.test(s||'')?Number(s):null;};
+  const indices=[...new Set(slides.map(indexOf).filter(x=>x!==null))].sort((a,b)=>a-b);
+  const active=slides.filter(e=>e.classList.contains('swiper-slide-active'));
+  if(indices.length!==o.count||indices.some((x,i)=>x!==i)||active.length!==1||indexOf(active[0])!==o.index)
+    return {error:'BACKGROUND_IMAGE_POSITION_CHANGED'};
+  const images=[...active[0].querySelectorAll('img')];
+  if(images.length!==1||active[0].querySelector('video')||
+      (images[0].currentSrc||images[0].src)!==o.imageUrl)return {error:'BACKGROUND_IMAGE_RESOURCE_CHANGED'};
+  const image=images[0],key=Symbol.for('xhs.research.backgroundImageLoading.v1');
+  let pending=globalThis[key];
+  if(pending!==undefined&&!(pending instanceof Map))return {error:'BACKGROUND_IMAGE_STATE_CHANGED'};
+  if(!pending){pending=new Map();globalThis[key]=pending;}
+  let changed=false;
+  if(o.action==='prepare') {
+    if(image.complete&&image.naturalWidth>0&&image.naturalHeight>0)
+      return {url:checked.url,uid:checked.uid,noteId:o.noteId,index:o.index,count:o.count,
+        imageUrl:o.imageUrl,documentTimeOrigin:performance.timeOrigin,
+        prepared:false,alreadyDecoded:true,changed:false,token:o.token,foregroundRequested:false};
+    if(image.getAttribute('loading')!=='lazy')return {error:'BACKGROUND_IMAGE_LAZY_ATTRIBUTE_REQUIRED'};
+    if(pending.has(o.token)||[...pending.values()].some(v=>v.image===image))
+      return {error:'BACKGROUND_IMAGE_PREPARATION_ALREADY_PENDING'};
+    pending.set(o.token,{image,noteId:o.noteId,index:o.index,count:o.count,url:o.imageUrl,
+      origin:o.documentTimeOrigin,before:'lazy'});
+    image.loading='eager';changed=true;
+  } else {
+    const own=pending.get(o.token);
+    if(!own||own.image!==image||own.noteId!==o.noteId||own.index!==o.index||own.count!==o.count||
+        own.url!==o.imageUrl||own.origin!==performance.timeOrigin||image.getAttribute('loading')!=='eager')
+      return {error:'BACKGROUND_IMAGE_RESTORE_SCOPE_CHANGED'};
+    image.setAttribute('loading',own.before);pending.delete(o.token);changed=true;
+  }
+  const after=GUARD(o);if(after.error)return after;
+  if(after.url!==checked.url||!image.isConnected||(image.currentSrc||image.src)!==o.imageUrl)
+    return {error:'BACKGROUND_IMAGE_RESOURCE_CHANGED'};
+  return {url:checked.url,uid:checked.uid,noteId:o.noteId,index:o.index,count:o.count,
+    imageUrl:o.imageUrl,documentTimeOrigin:performance.timeOrigin,token:o.token,
+    prepared:o.action==='prepare',restored:o.action==='restore',changed,
+    loadingAttribute:image.getAttribute('loading'),foregroundRequested:false,
+    directNetworkRequested:false,normalPageLoadingMayOccur:o.action==='prepare',
+    readOnly:false,visualReviewPerformed:false,sourceUrlUnchanged:true};
+}
