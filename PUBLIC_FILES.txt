@@ -242,5 +242,8 @@ scripts/test_reading_visibility.mjs
 scripts/xhs_observed_search_recovery.py
 scripts/test_observed_search_recovery.py
 scripts/xhs_background_route.py
+references/public-comment-verification.md
+scripts/test_public_comment_check.py
+scripts/xhs_public_comment_check.py
 scripts/test_background_route.py
 references/background-route.md
