@@ -638,6 +638,65 @@ class HiddenRootReplyDependency(unittest.TestCase):
         self.assertIn(Path(self.capture['snapshot']).stem,context['sourceHashes'])
         self.assertEqual(self.p.task(self.root),before)
 
+    def delayed_observation(self, delay=1):
+        value=copy.deepcopy(self.pending);cov=value['deepCoverage']
+        cov['documentObservation'].update(startedAt=2990,observedAt=3000+delay)
+        cov['rootScrollProgress']['lastObservation']['observedAt']=3000
+        return value
+
+    def test_checkpoint_and_capture_can_be_sampled_within_one_observation(self):
+        baseline=b.discovered_reply_context(self.p,self.p.task(self.reply))
+        for delay in [1,25,150]:
+            with self.subTest(delay=delay):
+                b.store_capture(self.p,self.p.task(self.root),self.delayed_observation(delay),count_stall=False)
+                before=copy.deepcopy(self.p.task(self.root))
+                context=b.discovered_reply_context(self.p,self.p.task(self.reply))
+                self.assertIsNotNone(context)
+                self.assertEqual(context['scopeId'],baseline['scopeId'])
+                self.assertEqual(context['rootIds'],[ROOT]);self.assertEqual(context['maxRootScrolls'],0)
+                self.assertEqual(self.p.task(self.root),before)
+
+    def test_delayed_observation_can_verify_replies_without_changing_parent(self):
+        self.pending=self.delayed_observation()
+        b.store_capture(self.p,self.p.task(self.root),self.pending,count_stall=False)
+        before=copy.deepcopy(self.p.task(self.root))
+        result,markers=self.invoke([self.changed()])
+        self.assertTrue(result['repair_verified']);self.assertFalse(result['parent_repair_verified'])
+        self.assertEqual(markers[0]['rootIds'],[ROOT]);self.assertEqual(markers[0]['maxRootScrolls'],0)
+        self.assertEqual(self.p.task(self.root),before)
+
+    def test_delayed_checkpoint_requires_a_matching_finite_observation_window(self):
+        for kind in ['missing_start','boolean_start','nonfinite_start','start_after_checkpoint',
+                     'start_before_document','checkpoint_after_capture','nonfinite_checkpoint',
+                     'boolean_checkpoint','missing_scroll_time','different_scroll_time']:
+            with self.subTest(kind=kind):
+                value=self.delayed_observation();cov=value['deepCoverage'];obs=cov['documentObservation']
+                if kind=='missing_start':obs.pop('startedAt')
+                elif kind=='boolean_start':obs['startedAt']=True
+                elif kind=='nonfinite_start':obs['startedAt']=float('nan')
+                elif kind=='start_after_checkpoint':obs['startedAt']=3001
+                elif kind=='start_before_document':obs['startedAt']=999
+                elif kind=='checkpoint_after_capture':cov['checkpoint']['at']=3002
+                elif kind=='nonfinite_checkpoint':cov['checkpoint']['at']=float('inf')
+                elif kind=='boolean_checkpoint':cov['checkpoint']['at']=True
+                elif kind=='missing_scroll_time':cov['rootScrollProgress']['lastObservation'].pop('observedAt')
+                else:cov['rootScrollProgress']['lastObservation']['observedAt']=2999
+                b.store_capture(self.p,self.p.task(self.root),value,count_stall=False)
+                with patch.object(b,'Driver') as driver:
+                    self.assertIsNone(b.discovered_reply_context(self.p,self.p.task(self.reply)))
+                    driver.assert_not_called()
+
+    def test_delayed_capture_timestamp_does_not_renew_an_exhausted_probe(self):
+        self.invoke([self.pending,self.pending])
+        later=self.delayed_observation();later['deepCoverage']['documentObservation'].update(startedAt=3090,observedAt=3101)
+        later['deepCoverage']['checkpoint']['at']=3100
+        later['deepCoverage']['rootScrollProgress']['lastObservation']['observedAt']=3100
+        b.store_capture(self.p,self.p.task(self.root),later,count_stall=False)
+        with patch.object(b,'collect_one') as collect:
+            with self.assertRaisesRegex(b.BridgeError,'REPAIR_PROBE_ALREADY_USED'):
+                b.verify_local_fix(self.p.path,'test',self.reply,'A delayed timestamp is not a new scope')
+            collect.assert_not_called()
+
     def test_real_child_progress_preserves_every_root_field_and_pending_status(self):
         before=copy.deepcopy(self.p.task(self.root))
         result,markers=self.invoke([self.changed()])

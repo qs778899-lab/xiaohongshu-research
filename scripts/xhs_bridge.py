@@ -1685,11 +1685,19 @@ def hidden_root_render_dependency(project,task_id,payload):
             or scroll.get('lastObservation',{}).get('state')!='hidden_document_render_pending'
             or pending.get('state')!='scroll_submitted'):return None
     origin=observed.get('timeOrigin');at=observed.get('observedAt');submitted=pending.get('submittedAt')
-    wait=pending.get('minimumWaitMs')
+    wait=pending.get('minimumWaitMs');checkpoint_at=checkpoint.get('at')
     if (any(type(v) not in {int,float} or not math.isfinite(v)
-            for v in (origin,at,submitted,wait)) or origin<=0 or submitted<origin or wait<0
+            for v in (origin,at,submitted,wait,checkpoint_at)) or origin<=0 or submitted<origin or wait<0
             or at<submitted+wait or origin!=scroll.get('documentTimeOrigin')
-            or origin!=pending.get('documentTimeOrigin') or checkpoint.get('at')!=at):return None
+            or origin!=pending.get('documentTimeOrigin')):return None
+    if checkpoint_at!=at:
+        # The checkpoint and final document observation are sampled separately.
+        # A later capture is valid only inside this same measured observation;
+        # do not accept an older checkpoint carried over from a prior call.
+        started=observed.get('startedAt');scroll_at=scroll.get('lastObservation',{}).get('observedAt')
+        if (any(type(v) not in {int,float} or not math.isfinite(v)
+                for v in (started,scroll_at))
+                or not origin<=started<=checkpoint_at<=at or scroll_at!=checkpoint_at):return None
     # Timestamps and repeated snapshot hashes are not new authority. The
     # existing scope ID remains stable while the known parent set is unchanged.
     return {'task_id':task_id,'fault':{},'blocked_dependency':'root_hidden_render_pending'}
