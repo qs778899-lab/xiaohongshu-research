@@ -512,6 +512,123 @@ class HiddenRootReplyDependency(unittest.TestCase):
             'is_reply':True,'text':'Newly rendered child text'})
         return value
 
+    def review_verified_reply(self):
+        task=self.p.task(self.reply);progress=task['payload']['bridge']
+        receipt={'target':fixture.NOTE,'action':'read','outcome':'ready','observed_at':legacy.now(),
+            'summary':'Read the newly rendered child text; parent remains pending.',
+            'gaps':['root wait'],'source_file':progress['last_snapshot'],'url':fixture.URL,
+            'target_verified':True,'content_ready':True,'view_consistent':True,'reviewed':True,
+            'complete':False,'positions':['all captured comment text'],
+            'bridge_snapshot_hashes':progress['hashes']}
+        path=self.base.c.f.root/'reply-actual-review.json';legacy.write_json(path,receipt)
+        b.review(self.p,self.reply,path)
+
+    def child_with_inherited_scroll_status(self):
+        value=self.changed();value['deepCoverage']['rootPaginationState']='stalled'
+        result,_=self.invoke([value]);self.assertTrue(result['repair_verified'])
+        return result
+
+    def misattribute_child_stall(self,result):
+        task=self.p.task(self.root);progress=task['payload']['bridge']
+        progress['fault']={'code':'COMMENT_PAGINATION_STALLED','hold':True,'at':legacy.now(),
+            'recovery':{'exhausted':True},'source_snapshot':result['snapshot'],
+            'source_sha256':Path(result['snapshot']).stem,'inherited_shared_stall':True}
+        old=copy.deepcopy(progress['fault'])
+        self.p.db.execute('UPDATE tasks SET payload=? WHERE id=?',(xp.dumps(task['payload']),self.root));self.p.db.commit()
+        return old
+
+    def test_work_after_reply_review_does_not_dispatch_the_waiting_parent(self):
+        self.invoke([self.changed()]);self.review_verified_reply()
+        before=copy.deepcopy(self.p.task(self.root));calls=[]
+        def collect(db,binding,driver,task,**kwargs):
+            calls.append((task['id'],b.active_discovered_reply_scope(db,task)))
+            return b.store_capture(db,task,copy.deepcopy(self.pending))
+        with patch.object(b,'collect_one',collect):
+            b.work(self.p.path,'test',units=1,max_seconds=30,interval=3,task_ids=[self.reply])
+        self.assertEqual([c[0] for c in calls],[self.reply])
+        self.assertEqual(calls[0][1]['maxRootScrolls'],0)
+        self.assertEqual(self.p.task(self.root),before)
+
+    def test_reply_only_snapshot_does_not_create_a_shared_root_failure(self):
+        result=self.child_with_inherited_scroll_status();before=copy.deepcopy(self.p.task(self.root))
+        raw=legacy.read_json(result['snapshot'],{});shared=self.p.path/'bridge'/'comment-progress'/(fixture.NOTE+'.json')
+        legacy.write_json(shared,merge_browser_progress({},{'coverage':raw['deepCoverage'],'data':raw['results']},result['snapshot']))
+        self.assertEqual(b.sync_shared_comment_stall(self.p,self.p.task(self.root)),before)
+        self.assertEqual(self.p.task(self.root),before)
+
+    def test_lost_verified_scope_cannot_fall_back_to_unrestricted_collection(self):
+        self.invoke([self.changed()]);b.hold_task(self.p,self.root,'DEEP_READ_FAILED')
+        with patch.object(b,'prepare_target') as prepare:
+            with self.assertRaisesRegex(b.BridgeError,'DISCOVERED_REPLY_AUTHORITY_REQUIRED'):
+                b.collect_one(self.p,self.base.c.binding,None,self.p.task(self.reply))
+            prepare.assert_not_called()
+
+    def test_proven_reply_only_misattribution_is_archived_without_browser_access(self):
+        result=self.child_with_inherited_scroll_status();old=self.misattribute_child_stall(result)
+        before=copy.deepcopy(self.p.task(self.root));old_sources=copy.deepcopy(before['payload']['bridge']['hashes'])
+        with patch.object(b,'Driver') as driver,patch.object(b,'lease') as lease:
+            task=b.reconcile_reply_only_root_fault(self.p,self.p.task(self.root))
+            driver.assert_not_called();lease.assert_not_called()
+        progress=task['payload']['bridge'];self.assertNotIn('fault',progress)
+        self.assertEqual(progress['reply_only_root_fault_history'][-1]['fault'],old)
+        self.assertEqual(progress['hashes'],old_sources);self.assertEqual(task['status'],'pending')
+        self.assertFalse(progress['collection_end'])
+        self.assertIsNotNone(b.active_discovered_reply_scope(self.p,self.p.task(self.reply)))
+
+    def test_reconciliation_preserves_unrelated_failures_and_real_root_stalls(self):
+        result=self.child_with_inherited_scroll_status()
+        for kind in ['own_failure','not_inherited','root_source','unverified_probe']:
+            with self.subTest(kind=kind):
+                self.misattribute_child_stall(result);task=self.p.task(self.root);fault=task['payload']['bridge']['fault']
+                if kind=='own_failure':fault['code']='DEEP_READ_FAILED'
+                elif kind=='not_inherited':fault.pop('inherited_shared_stall')
+                elif kind=='root_source':
+                    fault.update(source_snapshot=self.base.capture['snapshot'],source_sha256=Path(self.base.capture['snapshot']).stem)
+                else:
+                    child=self.p.task(self.reply);probe=child['payload']['bridge']['discovered_reply_scope']['probe_id']
+                    child['payload']['bridge']['repair_probes'][probe]['verified']=False
+                    self.p.db.execute('UPDATE tasks SET payload=? WHERE id=?',(xp.dumps(child['payload']),self.reply))
+                self.p.db.execute('UPDATE tasks SET payload=? WHERE id=?',(xp.dumps(task['payload']),self.root));self.p.db.commit()
+                before=copy.deepcopy(self.p.task(self.root));b.reconcile_reply_only_root_fault(self.p,self.p.task(self.root))
+                self.assertEqual(self.p.task(self.root),before)
+
+    def test_invalidated_verified_scope_hands_off_without_parent_or_reply_network(self):
+        self.invoke([self.changed()]);self.review_verified_reply();b.hold_task(self.p,self.root,'DEEP_READ_FAILED')
+        before=copy.deepcopy(self.p.task(self.root))
+        with patch.object(b,'collect_one') as collect:
+            result=b.work(self.p.path,'test',units=1,max_seconds=30,interval=3,task_ids=[self.reply])
+            collect.assert_not_called()
+        self.assertEqual(result['processed_units'],0);self.assertEqual(result['event'],'handoff')
+        self.assertEqual(self.p.task(self.root),before)
+
+    def test_reconciliation_rejects_changed_probe_archive(self):
+        result=self.child_with_inherited_scroll_status();self.misattribute_child_stall(result)
+        child=self.p.task(self.reply)['payload']['bridge'];probe=child['discovered_reply_scope']['probe_id']
+        archive=Path(child['repair_probes'][probe]['result_archive']['file']);archive.write_text('{}')
+        before=copy.deepcopy(self.p.task(self.root));b.reconcile_reply_only_root_fault(self.p,self.p.task(self.root))
+        self.assertEqual(self.p.task(self.root),before)
+
+    def test_account_stop_prevents_legacy_fault_reconciliation(self):
+        result=self.child_with_inherited_scroll_status();self.misattribute_child_stall(result)
+        before=copy.deepcopy(self.p.task(self.root))
+        with patch.object(b,'lease',side_effect=b.BridgeError('SHARED_STOP')),patch.object(b,'collect_one') as collect:
+            with self.assertRaisesRegex(b.BridgeError,'SHARED_STOP'):
+                b.verify_local_fix(self.p.path,'test',self.reply,'Validate the existing immutable source chain')
+            collect.assert_not_called()
+        self.assertEqual(self.p.task(self.root),before)
+
+    def test_verify_reconciliation_retains_existing_scope_without_replaying_probe(self):
+        result=self.child_with_inherited_scroll_status();self.review_verified_reply()
+        self.misattribute_child_stall(result)
+        with patch.object(b,'collect_one') as collect:
+            checked=b.verify_local_fix(self.p.path,'test',self.reply,'Reconcile the proven child-only source')
+            collect.assert_not_called()
+        self.assertTrue(checked['local_parent_fault_reconciled'])
+        self.assertTrue(checked['existing_reply_scope_preserved']);self.assertEqual(checked['collection_attempts'],0)
+        self.assertFalse(checked['parent_repair_verified']);self.assertFalse(checked['root_pagination_resumed'])
+        self.assertEqual(len(self.p.task(self.reply)['payload']['bridge']['repair_probes']),1)
+        self.assertIsNotNone(b.active_discovered_reply_scope(self.p,self.p.task(self.reply)))
+
     def test_context_is_source_bound_and_neither_faults_nor_completes_root(self):
         before=copy.deepcopy(self.p.task(self.root))
         context=b.discovered_reply_context(self.p,self.p.task(self.reply))

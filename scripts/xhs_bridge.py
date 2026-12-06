@@ -1470,6 +1470,9 @@ def prepare_target(project,b,driver,task,*,text_only=False):
 def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=None,discovered_reply_probe=None,fast_mode=False):
     p=task['payload'];stage=p['stage']
     reply_marker=discovered_reply_probe or active_discovered_reply_scope(project,task)
+    if (stage=='replies' and reply_marker is None
+            and p.get('bridge',{}).get('discovered_reply_scope',{}).get('state')=='verified'):
+        raise BridgeError('DISCOVERED_REPLY_AUTHORITY_REQUIRED')
     if reply_marker is not None:
         validate_discovered_reply_marker(project,task,reply_marker)
         if root_repair_probe is not None:raise BridgeError('COMMENT_PHASE_AUTHORITY_CONFLICT')
@@ -1637,6 +1640,9 @@ def sync_shared_comment_stall(project,task):
             or not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest()!=h):
         raise BridgeError('IMMUTABLE_SOURCE_CHANGED')
     raw=json.loads(source.read_text());coverage=raw.get('deepCoverage',{})
+    # A bounded child acquisition never exercised parent pagination. Its
+    # inherited scroll status cannot become a new failure on a roots task.
+    if coverage.get('discoveredReplyScope') is not None:return task
     if (coverage.get('rootPaginationState')!='stalled' or coverage.get('explicitEnd') is True
             or target_path(urlparse(raw.get('url','')).path) not in {'/explore/'+p['target'],'/search_result/'+p['target']}):return task
     pr=p.setdefault('bridge',{})
@@ -1683,6 +1689,42 @@ def hidden_root_render_dependency(project,task_id,payload):
     # Timestamps and repeated snapshot hashes are not new authority. The
     # existing scope ID remains stable while the known parent set is unchanged.
     return {'task_id':task_id,'fault':{},'blocked_dependency':'root_hidden_render_pending'}
+
+
+def reconcile_reply_only_root_fault(project,task):
+    """Archive only a proven child-only misattribution; retain real root holds."""
+    p=task['payload'];pr=p.get('bridge',{});fault=pr.get('fault',{})
+    if (task['status']!='pending' or p.get('stage')!='roots'
+            or fault.get('code')!='COMMENT_PAGINATION_STALLED' or fault.get('hold') is not True
+            or fault.get('inherited_shared_stall') is not True):return task
+    h=fault.get('source_sha256');expected=project.path/'bridge'/'raw'/(str(h)+'.json')
+    if h in pr.get('hashes',[]) or fault.get('source_snapshot')!=str(expected):return task
+    raw=comment_scope_source(project,h,p['target']);marker=raw.get('deepCoverage',{}).get('discoveredReplyScope')
+    if (not isinstance(marker,dict) or marker.get('kind')!='discovered_replies_v1'
+            or marker.get('noteId')!=p['target'] or marker.get('maxRootScrolls')!=0
+            or marker.get('rootScrollsSubmitted')!=0 or marker.get('parentPaginationAttempted') is not False):return task
+    clean=json.loads(xp.dumps(p));clean['bridge'].pop('fault')
+    parent=hidden_root_render_dependency(project,task['id'],clean)
+    if not parent:return task
+    child_id=marker.get('taskId')
+    if not project.db.execute("SELECT 1 FROM tasks WHERE id=? AND kind='native'",(child_id,)).fetchone():return task
+    child=project.task(child_id);cb=child['payload'].get('bridge',{})
+    if child['payload'].get('stage')!='replies' or child['payload'].get('target')!=p['target'] or h not in cb.get('hashes',[]):return task
+    probe=cb.get('discovered_reply_scope',{}).get('probe_id')
+    recorded=cb.get('repair_probes',{}).get(probe,{}).get('scope_context',{})
+    keys=('kind','noteId','scopeId','taskId','rootIds','sourceHashes','parentFaults','maxRootScrolls')
+    if (any(marker.get(k)!=recorded.get(k) for k in keys) or recorded.get('parentFaults')!=[parent]
+            or not set(recorded.get('sourceHashes',[]))<=set(pr.get('hashes',[]))
+            or Path(pr.get('last_snapshot','')).stem not in recorded.get('sourceHashes',[])
+            or not active_discovered_reply_scope(project,child,recorded)):return task
+    before=json.loads(xp.dumps(fault))
+    pr.setdefault('reply_only_root_fault_history',[]).append({'fault':before,'at':legacy.now(),
+        'reason':'child_only_snapshot_did_not_attempt_parent_pagination',
+        'root_snapshot':pr['last_snapshot'],'reply_snapshot':str(expected),'reply_task':child_id})
+    pr.pop('fault');pr['collection_end']=False
+    project.db.execute('UPDATE tasks SET payload=?,reason=?,updated=? WHERE id=?',
+        (xp.dumps(p),'reply_only_root_fault_reconciled',legacy.now(),task['id']));project.db.commit()
+    return project.task(task['id'])
 
 
 def discovered_reply_context(project,task):
@@ -2200,7 +2242,20 @@ def verify_local_fix(project,name,task_id,basis):
             return dict(result,metrics=driver.metrics)
         if task['payload'].get('stage') in {'roots','replies'}:
             if not basis:raise BridgeError('REPAIR_BASIS_REQUIRED')
+            reconciled_parent=False
+            if task['payload'].get('stage')=='replies':
+                for row in db.db.execute("SELECT id FROM tasks WHERE kind='native' AND json_extract(payload,'$.stage')='roots' AND json_extract(payload,'$.target')=?",(task['payload']['target'],)).fetchall():
+                    parent=db.task(row['id']);pf=parent['payload'].get('bridge',{}).get('fault',{})
+                    if pf.get('inherited_shared_stall') is True:
+                        with lease(project,b):pass
+                        reconciled=reconcile_reply_only_root_fault(db,parent)
+                        reconciled_parent |= bool(pf) and not reconciled['payload'].get('bridge',{}).get('fault')
             context=discovered_reply_context(db,task)
+            if reconciled_parent and context and active_discovered_reply_scope(db,task,context):
+                return {'task_id':task_id,'local_parent_fault_reconciled':True,
+                    'existing_reply_scope_preserved':True,'collection_attempts':0,
+                    'parent_repair_verified':False,'requires_codex_review':False,
+                    'root_pagination_resumed':False,'metrics':driver.metrics}
             if context:return verify_discovered_replies(db,b,driver,task,basis,context)
             return verify_comment_local_fix(db,b,driver,task,basis)
         if task['payload'].get('stage') not in {'search','author'} or fault.get('code') not in LOCAL_FAULTS|{'PAGINATION_STALLED'}:
@@ -2308,7 +2363,8 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                 selection_ids=list(task_ids) if task_ids is not None else None
                 if selection_ids is not None:
                     for t in allrows:
-                        if t['id'] in task_ids and t['payload'].get('stage')=='replies':
+                        if (t['id'] in task_ids and t['payload'].get('stage')=='replies'
+                                and t['payload'].get('bridge',{}).get('discovered_reply_scope',{}).get('state')!='verified'):
                             deps=[x['id'] for x in allrows if x['payload'].get('stage')=='roots' and x['payload'].get('target')==t['payload'].get('target') and x['status']=='pending']
                             for dep in deps:
                                 if dep not in selection_ids:selection_ids.insert(selection_ids.index(t['id']),dep)
@@ -2321,6 +2377,8 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                     if p['stage'] in {'roots','replies'}:t=sync_shared_comment_stall(db,t)
                     p=t['payload'];pr=p.get('bridge',{});fault=pr.get('fault',{})
                     reply_scope=active_discovered_reply_scope(db,t) if p['stage']=='replies' else None
+                    if (p['stage']=='replies' and pr.get('discovered_reply_scope',{}).get('state')=='verified'
+                            and reply_scope is None):continue
                     diagnostic=capture_diagnostic_status(db,t)
                     if diagnostic['confirmed_hashes'] or diagnostic['invalid']:
                         pr['awaiting_review']=bool(set(pr.get('hashes',[]))-set(pr.get('reviewed_hashes',[]))-
