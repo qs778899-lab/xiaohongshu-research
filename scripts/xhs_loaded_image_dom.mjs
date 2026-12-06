@@ -102,10 +102,11 @@ export function backgroundImageLoadingDom(o) {
   const images=[...active[0].querySelectorAll('img')];
   const rendered=images.filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0;});
   const image=images.length===1?images[0]:rendered.length===1?rendered[0]:null;
+  const undecoded=image&&!image.complete&&image.naturalWidth===0&&image.naturalHeight===0;
   if(!image||active[0].querySelector('video')||(image.currentSrc||image.src)!==o.imageUrl||
       images.some(e=>{if(e===image)return false;const r=e.getBoundingClientRect();
         return r.width!==0||r.height!==0||(e.currentSrc||e.src)!==o.imageUrl||!e.complete||
-          e.naturalWidth!==image.naturalWidth||e.naturalHeight!==image.naturalHeight;}))
+          (!undecoded&&(e.naturalWidth!==image.naturalWidth||e.naturalHeight!==image.naturalHeight));}))
     return {error:'BACKGROUND_IMAGE_RESOURCE_CHANGED'};
   const key=Symbol.for('xhs.research.backgroundImageLoading.v1');
   let pending=globalThis[key];

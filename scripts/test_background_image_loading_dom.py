@@ -71,6 +71,29 @@ class BackgroundImageLoadingTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate('[...document.querySelectorAll("img")].map(e=>e.getAttribute("loading"))'),['eager','lazy'])
         self.assertEqual(self.f.other.evaluate('[state,document.querySelector("input").value]'),[42,'kept'])
 
+    def add_precached_copy(self,changed_query=False):
+        self.page.evaluate('o=>{const original=document.querySelector("img");original.id="primary";original.style="width:100px;height:100px";const copy=original.cloneNode();copy.id="copy";copy.src=o.url+(o.changedQuery?"?other=/pixel.png":"");copy.loading="eager";copy.style="width:0;height:0";original.before(copy)}',dict(url=self.url,changedQuery=changed_query))
+        self.page.wait_for_function('document.querySelector("#copy").naturalWidth>0')
+
+    def test_predecoded_zero_size_copy_does_not_block_undecoded_original(self):
+        self.add_precached_copy()
+        # Pin the observed decode lag; the intercepted browser may otherwise
+        # share its cache with the main element before this assertion runs.
+        self.page.evaluate('()=>{const e=document.querySelector("#primary");for(const [k,v] of Object.entries({complete:false,naturalWidth:0,naturalHeight:0}))Object.defineProperty(e,k,{configurable:true,value:v})}')
+        self.assertEqual(self.page.evaluate('document.querySelector("#primary").naturalWidth'),0)
+        self.assertTrue(self.run_loading()['prepared'])
+        self.page.evaluate('()=>{const e=document.querySelector("#primary");for(const k of ["complete","naturalWidth","naturalHeight"])delete e[k]}')
+        self.page.wait_for_function('document.querySelector("#primary").naturalWidth>0')
+        self.assertTrue(self.run_loading('restore')['restored'])
+        self.assertEqual(self.page.evaluate('["primary","copy"].map(id=>document.getElementById(id).getAttribute("loading"))'),['lazy','eager'])
+        self.assertEqual(self.page.evaluate('document.querySelector("#primary").src'),self.url)
+        self.assertEqual(self.f.other.evaluate('[state,document.querySelector("input").value]'),[42,'kept'])
+
+    def test_predecoded_copy_with_changed_query_cannot_authorize_lazy_loading(self):
+        self.add_precached_copy(changed_query=True)
+        self.assertEqual(self.run_loading()['error'],'BACKGROUND_IMAGE_RESOURCE_CHANGED')
+        self.assertEqual(self.page.evaluate('document.querySelector("#primary").getAttribute("loading")'),'lazy')
+
     def test_second_rendered_image_is_not_accepted_for_restore(self):
         self.run_loading();self.page.wait_for_function('document.querySelector("img").naturalWidth>0');self.add_loaded_copy(visible=True)
         self.assertEqual(self.run_loading('restore')['error'],'BACKGROUND_IMAGE_RESOURCE_CHANGED')

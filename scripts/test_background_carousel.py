@@ -28,7 +28,7 @@ class BackgroundCarousel(unittest.TestCase):
             def __init__(self):
                 self.calls=[];self.index=0;self.origin=1000;self.focus=False;self.ready=True
                 self.url=fixture.URL;self.uid=fixture.UID;self.unknown_at=None;self.video=False
-                self.bad_url=False;self.ambiguous=False;self.loading=None;self.extra_images=[]
+                self.bad_url=False;self.ambiguous=False;self.loading=None;self.extra_images=[];self.zero_decode=False
             def call(self,action,binding,role,**fields):
                 test.assertEqual(binding['context_id'],test.binding['context_id']);test.assertEqual(role,'detail')
                 self.calls.append((action,copy.deepcopy(fields)));page=binding['tabs'][role]['page']
@@ -41,9 +41,10 @@ class BackgroundCarousel(unittest.TestCase):
                         scope='unique_registered_page_window_only',windowFocusRequested=False,windowRestoreRequested=False,
                         window=dict(id=7,state='normal',focused=self.focus),tab=dict(id=4,windowId=7,url=self.url,active=True))
                 if action=='media_state':
-                    return dict(index=self.index,count=3,kind='video' if self.video else 'image',mediaEvidence=dict(
+                    return dict(index=self.index,count=3,kind='video' if self.video else 'empty_or_unloaded' if self.zero_decode and not self.ready else 'image',mediaEvidence=dict(
                         images=[dict(src='https://example.invalid/unobserved.png' if self.bad_url else test.urls[self.index],
-                            loaded=self.ready,complete=self.ready,naturalWidth=1,naturalHeight=1,loading=self.loading,
+                            loaded=self.ready,complete=self.ready,naturalWidth=0 if self.zero_decode and not self.ready else 1,
+                            naturalHeight=0 if self.zero_decode and not self.ready else 1,loading=self.loading,
                             visible=True,rect=dict(width=10,height=10))]+copy.deepcopy(self.extra_images),
                         videos=[{}] if self.video else [],backgrounds=[]))
                 if action=='media_select':
@@ -135,6 +136,29 @@ class BackgroundCarousel(unittest.TestCase):
         result=self.invoke(loading_driver=loader)
         self.assertTrue(result['requested_positions_captured']);self.assertEqual(loader.calls,['prepare','restore'])
         self.assertEqual(self.driver.loading,'lazy');self.assertEqual(len(self.selections()),1)
+
+    def test_lazy_main_with_predecoded_zero_size_copy_is_loaded_once(self):
+        self.driver.ready=False;self.driver.zero_decode=True;self.driver.loading='lazy'
+        self.driver.extra_images=[dict(src=self.urls[1],visible=False,complete=True,
+            naturalWidth=1,naturalHeight=1,rect=dict(width=0,height=0))]
+        loader=self.loading_driver();result=self.invoke(loading_driver=loader)
+        self.assertTrue(result['requested_positions_captured'])
+        self.assertEqual(loader.calls,['prepare','restore']);self.assertEqual(self.copy_calls,[self.urls[1]])
+        self.assertEqual(self.driver.loading,'lazy');self.assertEqual(len(self.selections()),1)
+
+    def test_other_zero_size_resource_does_not_trigger_loading(self):
+        self.driver.ready=False;self.driver.zero_decode=True;self.driver.loading='lazy'
+        self.driver.extra_images=[dict(src=self.urls[2],visible=False,complete=True,
+            naturalWidth=1,naturalHeight=1,rect=dict(width=0,height=0))]
+        loader=self.loading_driver();result=self.invoke(loading_driver=loader)
+        self.assertFalse(result['requested_positions_captured']);self.assertEqual(loader.calls,[])
+        self.assertEqual(self.copy_calls,[]);self.assertEqual(self.driver.loading,'lazy')
+
+    def test_video_with_lazy_image_does_not_trigger_loading(self):
+        self.driver.video=True;self.driver.ready=False;self.driver.loading='lazy'
+        loader=self.loading_driver();result=self.invoke(loading_driver=loader)
+        self.assertEqual(result['position_gaps'][0]['code'],'BACKGROUND_CAROUSEL_IMAGE_ONLY')
+        self.assertEqual(loader.calls,[]);self.assertEqual(self.copy_calls,[])
 
     def test_unsuccessful_lazy_loading_restores_attribute_without_new_preparation(self):
         self.driver.ready=False;self.driver.loading='lazy';loader=self.loading_driver(decode=False)

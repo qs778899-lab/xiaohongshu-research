@@ -183,9 +183,21 @@ def capture(project,name,source_file,positions,driver=None,copier=None,observati
                     state,_,_=guarded(observe)
                     if state['index']==position-1:
                         images=state.get('mediaEvidence',{}).get('images',[])
-                        if (prepared is None and len(images)==1 and images[0].get('loading')=='lazy'
-                                and images[0].get('loaded') is False):
-                            image_url=images[0].get('src')
+                        loading_images=images
+                        if len(images)>1:
+                            primary=[i for i in images if i.get('visible') is True
+                                and i.get('rect',{}).get('width',0)>0 and i.get('rect',{}).get('height',0)>0]
+                            loading_images=(primary if len(primary)==1 and primary[0].get('complete') is False
+                                and primary[0].get('naturalWidth')==0 and primary[0].get('naturalHeight')==0 and all(
+                                    i is primary[0] or (i.get('visible') is False and i.get('rect',{}).get('width')==0
+                                        and i.get('rect',{}).get('height')==0 and i.get('complete') is True
+                                        and i.get('src')==primary[0].get('src')) for i in images) else [])
+                        if (prepared is None and state.get('kind') in {'image','empty_or_unloaded'}
+                                and not state.get('mediaEvidence',{}).get('videos')
+                                and not state.get('mediaEvidence',{}).get('backgrounds')
+                                and len(loading_images)==1 and loading_images[0].get('loading')=='lazy'
+                                and loading_images[0].get('loaded') is False):
+                            image_url=loading_images[0].get('src')
                             require(image_url in source_urls,'BACKGROUND_CAROUSEL_OBSERVED_IMAGE_REQUIRED')
                             token=uuid.uuid4().hex
                             claim_key=xp.digest({'uid':b['account_uid'],'page':b['tabs']['detail']['page'],
