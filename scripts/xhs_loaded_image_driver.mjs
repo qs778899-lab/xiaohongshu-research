@@ -5,6 +5,38 @@ import {connectorStatus} from './xhs_connector_health.mjs';
 import {inspectDom,selectResults,requirePinnedProfile,executeBoundDom} from './xhs_bridge_driver.mjs';
 import {loadedImageDom,backgroundImageLoadingDom} from './xhs_loaded_image_dom.mjs';
 
+export async function observeNativeImageWindow(native,url) {
+  const matches=await native('tabs.query',[{url}]);
+  if(!Array.isArray(matches)||!matches.length)throw Error('LOADED_IMAGE_NATIVE_TARGET_UNCONFIRMED');
+  const tabs=matches.map(t=>({id:t?.id,windowId:t?.windowId,url:t?.url,active:t?.active}));
+  const windowId=tabs[0].windowId;
+  if(tabs.some(t=>!Number.isInteger(t.id)||t.id<0||!Number.isInteger(t.windowId)||t.windowId<0||
+      t.windowId!==windowId||t.url!==url||typeof t.active!=='boolean')||
+      new Set(tabs.map(t=>t.id)).size!==tabs.length)throw Error('LOADED_IMAGE_NATIVE_TARGET_UNCONFIRMED');
+  const window=await native('windows.get',[windowId,{populate:false}]);
+  if(window?.id!==windowId||typeof window.focused!=='boolean'||typeof window.state!=='string')
+    throw Error('LOADED_IMAGE_NATIVE_TARGET_UNCONFIRMED');
+  return {tabs,window:{id:window.id,focused:window.focused,state:window.state}};
+}
+
+export async function verifyNativeImageWindow(native,url,before) {
+  const matches=await native('tabs.query',[{url}]);
+  if(!Array.isArray(matches)||matches.length!==before.tabs.length||
+      new Set(matches.map(t=>t?.id)).size!==before.tabs.length||
+      matches.some(t=>!before.tabs.some(b=>b.id===t?.id&&b.windowId===t.windowId&&b.url===t.url&&b.active===t.active)))
+    throw Error('LOADED_IMAGE_WINDOW_CHANGED');
+  for(const tab of before.tabs) {
+    const after=await native('tabs.get',[tab.id]);
+    if(after?.id!==tab.id||after.windowId!==tab.windowId||after.url!==tab.url||after.active!==tab.active)
+      throw Error('LOADED_IMAGE_WINDOW_CHANGED');
+  }
+  const after=await native('windows.get',[before.window.id,{populate:false}]);
+  if(after?.id!==before.window.id||after.focused!==before.window.focused||after.state!==before.window.state)
+    throw Error('LOADED_IMAGE_WINDOW_CHANGED');
+  return {windowStateUnchanged:true,windowFocusedBefore:before.window.focused,windowFocusedAfter:after.focused,
+    nativeUrlMatchCount:before.tabs.length,nativeWindowScope:'same_window_matching_tabs_unchanged'};
+}
+
 export async function run(c) {
   if(!['read','prepare','restore'].includes(c.action)||c.windowMode&&c.windowMode!=='background'||c.surface||
     !/^[A-Fa-f0-9]{32}$/.test(c.tab||''))throw Error('LOADED_IMAGE_BACKGROUND_TARGET_REQUIRED');
@@ -19,11 +51,9 @@ export async function run(c) {
   const tabs=await sendCommand('tabs',{...bound,op:'list'}),matches=tabs.filter(t=>t.page===c.tab);
   if(matches.length!==1)throw Error('LOADED_IMAGE_EXISTING_LEASE_REQUIRED');
   const target=matches[0],native=(method,args)=>sendCommand('chrome-call',{contextId:c.contextId,chromeMethod:method,chromeArgs:args});
-  const nativeTabs=await native('tabs.query',[{url:target.url}]);
-  if(nativeTabs.length!==1)throw Error('LOADED_IMAGE_NATIVE_TARGET_UNCONFIRMED');
-  const tab=nativeTabs[0],before=await native('windows.get',[tab.windowId,{populate:false}]);
-  if(tab.url!==target.url||typeof tab.active!=='boolean'||typeof before.focused!=='boolean')
-    throw Error('LOADED_IMAGE_NATIVE_TARGET_UNCONFIRMED');
+  // The CDP lease selects the read target. Same-URL tabs are only a read-only
+  // window audit; never infer the leased page from whichever tab is active.
+  const before=await observeNativeImageWindow(native,target.url);
   const o={uid:c.uid,noteId:c.noteId,kind:c.kind,commentId:c.commentId,imageUrl:c.imageUrl,inspectOnly:c.inspectOnly,
     action:c.action,index:c.index,count:c.count,documentTimeOrigin:c.documentTimeOrigin,inventoryUrl:c.inventoryUrl,token:c.token,
     stage:'body',backgroundText:true,expectedPath:'/explore/'+c.noteId,guardOnly:true};
@@ -33,10 +63,8 @@ export async function run(c) {
   const code=buildEvaluateExpression(`(()=>{const selectResults=${selectResults.toString()};return (${dom})(${JSON.stringify(o)});})()`,[]);
   const data=(await executeBoundDom(sendCommandFull,{...c,windowMode:'background'},code)).data;
   if(data?.error)throw Error(data.error);
-  const afterTab=await native('tabs.get',[tab.id]),after=await native('windows.get',[tab.windowId,{populate:false}]);
-  if(afterTab.windowId!==tab.windowId||afterTab.url!==tab.url||afterTab.active!==tab.active||
-    after.focused!==before.focused||after.state!==before.state)throw Error('LOADED_IMAGE_WINDOW_CHANGED');
-  return {...data,windowStateUnchanged:true,windowFocusedBefore:before.focused,windowFocusedAfter:after.focused};
+  const proof=await verifyNativeImageWindow(native,target.url,before);
+  return {...data,...proof};
 }
 if(process.argv[1]&&pathToFileURL(path.resolve(process.argv[1])).href===import.meta.url){
   const {createInterface}=await import('node:readline');

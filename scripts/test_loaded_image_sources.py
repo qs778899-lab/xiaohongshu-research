@@ -4,6 +4,8 @@ from contextlib import contextmanager
 import copy
 import hashlib
 import json
+import shutil
+import subprocess
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -120,6 +122,74 @@ class InspectedCommentSources(unittest.TestCase):
         for change in [dict(kind='body'),dict(inspect_only=True)]:
             with self.assertRaisesRegex(bridge.BridgeError,'LOADED_IMAGE_INVENTORY_ARGUMENTS_REQUIRED'):self.invoke(**change)
         self.assertEqual(self.calls,[])
+
+
+class NativeImageWindowTests(unittest.TestCase):
+    def run_js(self,body):
+        node=shutil.which('node')
+        if not node:self.skipTest('Node is not installed')
+        module=Path(__file__).with_name('xhs_loaded_image_driver.mjs').as_uri()
+        script='''import assert from 'node:assert/strict';
+import {observeNativeImageWindow,verifyNativeImageWindow} from MODULE;
+const url='https://www.xiaohongshu.com/explore/'+'a'.repeat(24);
+const state={tabs:[{id:1,windowId:8,url,active:false},{id:2,windowId:8,url,active:true}],
+  window:{id:8,focused:false,state:'normal'}};
+const calls=[];
+const native=async(method,args)=>{
+  calls.push(method);
+  if(method==='tabs.query')return structuredClone(state.tabs.filter(t=>t.url===args[0].url));
+  if(method==='tabs.get')return structuredClone(state.tabs.find(t=>t.id===args[0]));
+  if(method==='windows.get')return structuredClone(state.window);
+  throw Error('Unexpected native mutation');
+};
+'''.replace('MODULE',json.dumps(module))+body
+        result=subprocess.run([node,'--input-type=module','-'],input=script,text=True,capture_output=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_duplicate_urls_in_one_window_are_audited_without_selecting_a_tab(self):
+        self.run_js('''const before=await observeNativeImageWindow(native,url);
+assert.deepEqual(before.tabs.map(t=>t.id),[1,2]);
+const proof=await verifyNativeImageWindow(native,url,before);
+assert.equal(proof.nativeUrlMatchCount,2);assert.equal(proof.windowStateUnchanged,true);
+assert.equal(proof.windowFocusedBefore,false);assert.equal(proof.windowFocusedAfter,false);
+assert(calls.every(x=>['tabs.query','tabs.get','windows.get'].includes(x)));''')
+
+    def test_single_tab_and_reordered_duplicate_matches_remain_valid(self):
+        self.run_js('''const before=await observeNativeImageWindow(native,url);state.tabs.reverse();
+assert.equal((await verifyNativeImageWindow(native,url,before)).nativeUrlMatchCount,2);
+state.tabs.pop();const single=await observeNativeImageWindow(native,url);
+assert.equal((await verifyNativeImageWindow(native,url,single)).nativeUrlMatchCount,1);''')
+
+    def test_missing_cross_window_or_malformed_native_matches_are_rejected(self):
+        self.run_js('''const original=structuredClone(state.tabs);
+for(const change of [()=>state.tabs=[],()=>state.tabs[1].windowId=9,
+  ()=>state.tabs[1].id=1,()=>state.tabs[0].active=null,()=>state.tabs[0].id=-1,
+  ()=>state.window.id=9,()=>state.window.focused=null]) {
+  state.tabs=structuredClone(original);state.window={id:8,focused:false,state:'normal'};change();
+  await assert.rejects(()=>observeNativeImageWindow(native,url),/LOADED_IMAGE_NATIVE_TARGET_UNCONFIRMED/);
+}''')
+
+    def test_any_matching_tab_or_window_change_discards_the_read(self):
+        self.run_js('''const original=structuredClone(state.tabs);
+for(const change of [()=>state.tabs.pop(),()=>state.tabs[0].active=true,
+  ()=>state.tabs[1].url+='?changed=1',()=>state.tabs[1].windowId=9,
+  ()=>state.tabs[1]=structuredClone(state.tabs[0]),
+  ()=>state.tabs.push({id:3,windowId:8,url,active:false}),
+  ()=>state.window.focused=true,()=>state.window.state='minimized']) {
+  state.tabs=structuredClone(original);state.window={id:8,focused:false,state:'normal'};
+  const before=await observeNativeImageWindow(native,url);change();
+  await assert.rejects(()=>verifyNativeImageWindow(native,url,before),/LOADED_IMAGE_WINDOW_CHANGED/);
+}''')
+
+    def test_native_tab_race_after_url_inventory_is_rejected(self):
+        self.run_js('''const before=await observeNativeImageWindow(native,url);
+const raced=async(method,args)=>method==='tabs.get'?{...await native(method,args),active:true}:native(method,args);
+await assert.rejects(()=>verifyNativeImageWindow(raced,url,before),/LOADED_IMAGE_WINDOW_CHANGED/);''')
+
+    def test_duplicate_inventory_cannot_hide_a_missing_candidate(self):
+        self.run_js('''const before=await observeNativeImageWindow(native,url);
+const raced=async(method,args)=>method==='tabs.query'?[structuredClone(state.tabs[0]),structuredClone(state.tabs[0])]:native(method,args);
+await assert.rejects(()=>verifyNativeImageWindow(raced,url,before),/LOADED_IMAGE_WINDOW_CHANGED/);''')
 
 
 if __name__=='__main__':unittest.main()
