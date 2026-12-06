@@ -25,7 +25,7 @@ export async function run(c) {
   if(tab.url!==target.url||typeof tab.active!=='boolean'||typeof before.focused!=='boolean')
     throw Error('LOADED_IMAGE_NATIVE_TARGET_UNCONFIRMED');
   const o={uid:c.uid,noteId:c.noteId,kind:c.kind,commentId:c.commentId,imageUrl:c.imageUrl,inspectOnly:c.inspectOnly,
-    action:c.action,index:c.index,count:c.count,documentTimeOrigin:c.documentTimeOrigin,token:c.token,
+    action:c.action,index:c.index,count:c.count,documentTimeOrigin:c.documentTimeOrigin,inventoryUrl:c.inventoryUrl,token:c.token,
     stage:'body',backgroundText:true,expectedPath:'/explore/'+c.noteId,guardOnly:true};
   const guard=`(${inspectDom.toString()})`;
   const dom=(c.action==='read'?loadedImageDom:backgroundImageLoadingDom).toString().replaceAll('GUARD(o)',`${guard}(o)`);

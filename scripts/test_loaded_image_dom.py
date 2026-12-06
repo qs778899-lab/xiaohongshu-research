@@ -71,5 +71,12 @@ class LoadedImageTests(unittest.TestCase):
         self.assertNotIn('pngDataUrl',r)
         self.assertEqual(r['imageObservations'][0]['url'],self.opts['imageUrl'])
 
+    def test_inventory_document_and_url_are_required_to_still_match(self):
+        origin=self.page.evaluate('performance.timeOrigin');url=self.page.url
+        self.assertIn('pngDataUrl',self.run_image(documentTimeOrigin=origin,inventoryUrl=url))
+        for change in [dict(documentTimeOrigin=origin+1),dict(documentTimeOrigin=0),
+                       dict(documentTimeOrigin=str(origin)),dict(inventoryUrl=url+'?changed=1')]:
+            self.assertEqual(self.run_image(**change)['error'],'LOADED_IMAGE_DOCUMENT_CHANGED')
+
 
 if __name__=='__main__':unittest.main()

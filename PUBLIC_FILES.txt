@@ -262,3 +262,4 @@ references/background-carousel.md
 scripts/xhs_background_carousel.py
 scripts/test_background_carousel.py
 scripts/test_background_image_loading_dom.py
+scripts/test_loaded_image_sources.py

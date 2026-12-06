@@ -2,6 +2,10 @@
 export function loadedImageDom(o) {
   const checked=GUARD(o);
   if(checked.error)return checked;
+  if(o.documentTimeOrigin!==undefined && (!Number.isFinite(o.documentTimeOrigin) ||
+      o.documentTimeOrigin<=0 || performance.timeOrigin!==o.documentTimeOrigin) ||
+      o.inventoryUrl!==undefined && checked.url!==o.inventoryUrl)
+    return {error:'LOADED_IMAGE_DOCUMENT_CHANGED'};
   if(!/^[a-f0-9]{24}$/.test(o.noteId||'')||new URL(location.href).pathname!=='/explore/'+o.noteId)
     return {error:'LOADED_IMAGE_NOTE_CHANGED'};
   if(!['body','comment'].includes(o.kind))return {error:'LOADED_IMAGE_KIND_REQUIRED'};
@@ -53,6 +57,9 @@ export function loadedImageDom(o) {
   if(pixels.length>14000000)return {error:'LOADED_IMAGE_BYTE_BUDGET'};
   const after=GUARD(o);
   if(after.error)return after;
+  if(o.documentTimeOrigin!==undefined && performance.timeOrigin!==o.documentTimeOrigin ||
+      o.inventoryUrl!==undefined && after.url!==o.inventoryUrl)
+    return {error:'LOADED_IMAGE_DOCUMENT_CHANGED'};
   if(after.url!==checked.url||!image.isConnected||(image.currentSrc||image.src)!==o.imageUrl||
     image.naturalWidth!==w||image.naturalHeight!==h)return {error:'LOADED_IMAGE_CHANGED'};
   const resourceList=nodes=>[...new Set([...nodes].map(e=>e.currentSrc||e.src).filter(Boolean))];
