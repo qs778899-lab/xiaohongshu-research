@@ -28,7 +28,7 @@ class BackgroundCarousel(unittest.TestCase):
             def __init__(self):
                 self.calls=[];self.index=0;self.origin=1000;self.focus=False;self.ready=True
                 self.url=fixture.URL;self.uid=fixture.UID;self.unknown_at=None;self.video=False
-                self.bad_url=False;self.ambiguous=False;self.loading=None
+                self.bad_url=False;self.ambiguous=False;self.loading=None;self.extra_images=[]
             def call(self,action,binding,role,**fields):
                 test.assertEqual(binding['context_id'],test.binding['context_id']);test.assertEqual(role,'detail')
                 self.calls.append((action,copy.deepcopy(fields)));page=binding['tabs'][role]['page']
@@ -43,7 +43,8 @@ class BackgroundCarousel(unittest.TestCase):
                 if action=='media_state':
                     return dict(index=self.index,count=3,kind='video' if self.video else 'image',mediaEvidence=dict(
                         images=[dict(src='https://example.invalid/unobserved.png' if self.bad_url else test.urls[self.index],
-                            loaded=self.ready,complete=self.ready,naturalWidth=1,naturalHeight=1,loading=self.loading)],
+                            loaded=self.ready,complete=self.ready,naturalWidth=1,naturalHeight=1,loading=self.loading,
+                            visible=True,rect=dict(width=10,height=10))]+copy.deepcopy(self.extra_images),
                         videos=[{}] if self.video else [],backgrounds=[]))
                 if action=='media_select':
                     test.assertTrue(fields['backgroundText']);test.assertEqual(fields['expectedIndex'],self.index)
@@ -85,6 +86,22 @@ class BackgroundCarousel(unittest.TestCase):
 
     def test_current_position_needs_no_carousel_action(self):
         result=self.invoke([1]);self.assertTrue(result['requested_positions_captured']);self.assertEqual(self.selections(),[])
+
+    def test_decoded_zero_size_duplicate_does_not_change_selected_resource(self):
+        self.driver.extra_images=[dict(src=self.urls[0],visible=False,complete=True,
+            naturalWidth=1,naturalHeight=1,rect=dict(width=0,height=0))]
+        result=self.invoke([1]);self.assertTrue(result['requested_positions_captured'])
+        self.assertEqual(self.copy_calls,[self.urls[0]]);self.assertEqual(self.selections(),[])
+
+    def test_second_resource_or_rendered_or_unconfirmed_image_stays_ambiguous(self):
+        base=dict(src=self.urls[0],visible=False,complete=True,naturalWidth=1,naturalHeight=1,
+                  rect=dict(width=0,height=0))
+        for change in [dict(src=self.urls[1]),dict(visible=True,rect=dict(width=10,height=10)),
+                       dict(naturalWidth=2),dict(rect={}),dict(complete=False)]:
+            with self.subTest(change=change):
+                self.driver.extra_images=[{**base,**change}];result=self.invoke([1])
+                self.assertEqual(result['position_gaps'][0]['code'],'BACKGROUND_CAROUSEL_SINGLE_IMAGE_REQUIRED')
+        self.assertEqual(self.copy_calls,[]);self.assertEqual(self.selections(),[])
 
     def test_unknown_selection_is_not_replayed_with_another_request_shape(self):
         self.driver.unknown_at=1

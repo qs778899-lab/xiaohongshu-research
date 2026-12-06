@@ -93,9 +93,14 @@ export function backgroundImageLoadingDom(o) {
   if(indices.length!==o.count||indices.some((x,i)=>x!==i)||active.length!==1||indexOf(active[0])!==o.index)
     return {error:'BACKGROUND_IMAGE_POSITION_CHANGED'};
   const images=[...active[0].querySelectorAll('img')];
-  if(images.length!==1||active[0].querySelector('video')||
-      (images[0].currentSrc||images[0].src)!==o.imageUrl)return {error:'BACKGROUND_IMAGE_RESOURCE_CHANGED'};
-  const image=images[0],key=Symbol.for('xhs.research.backgroundImageLoading.v1');
+  const rendered=images.filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0;});
+  const image=images.length===1?images[0]:rendered.length===1?rendered[0]:null;
+  if(!image||active[0].querySelector('video')||(image.currentSrc||image.src)!==o.imageUrl||
+      images.some(e=>{if(e===image)return false;const r=e.getBoundingClientRect();
+        return r.width!==0||r.height!==0||(e.currentSrc||e.src)!==o.imageUrl||!e.complete||
+          e.naturalWidth!==image.naturalWidth||e.naturalHeight!==image.naturalHeight;}))
+    return {error:'BACKGROUND_IMAGE_RESOURCE_CHANGED'};
+  const key=Symbol.for('xhs.research.backgroundImageLoading.v1');
   let pending=globalThis[key];
   if(pending!==undefined&&!(pending instanceof Map))return {error:'BACKGROUND_IMAGE_STATE_CHANGED'};
   if(!pending){pending=new Map();globalThis[key]=pending;}

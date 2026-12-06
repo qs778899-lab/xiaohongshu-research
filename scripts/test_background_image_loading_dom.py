@@ -61,6 +61,31 @@ class BackgroundImageLoadingTests(unittest.TestCase):
         self.assertEqual(self.run_loading(guard_error='ACCOUNT_MISMATCH'),{'error':'ACCOUNT_MISMATCH'})
         self.assertEqual(self.page.evaluate('document.querySelector("img").getAttribute("loading")'),'lazy')
 
+    def add_loaded_copy(self,visible=False,foreign=False):
+        self.page.evaluate('o=>{const original=document.querySelector("img");const copy=original.cloneNode();copy.loading="eager";copy.id="copy";if(o.foreign)copy.src="https://test.xhscdn.com/other/pixel.png";if(!o.visible)copy.style="width:0;height:0";original.before(copy)}',dict(visible=visible,foreign=foreign))
+        self.page.wait_for_function('document.querySelector("#copy").naturalWidth>0')
+
+    def test_restore_original_attribute_after_platform_adds_zero_size_copy(self):
+        self.run_loading();self.page.wait_for_function('document.querySelector("img").naturalWidth>0')
+        self.add_loaded_copy();self.assertTrue(self.run_loading('restore')['restored'])
+        self.assertEqual(self.page.evaluate('[...document.querySelectorAll("img")].map(e=>e.getAttribute("loading"))'),['eager','lazy'])
+        self.assertEqual(self.f.other.evaluate('[state,document.querySelector("input").value]'),[42,'kept'])
+
+    def test_second_rendered_image_is_not_accepted_for_restore(self):
+        self.run_loading();self.page.wait_for_function('document.querySelector("img").naturalWidth>0');self.add_loaded_copy(visible=True)
+        self.assertEqual(self.run_loading('restore')['error'],'BACKGROUND_IMAGE_RESOURCE_CHANGED')
+        self.assertEqual(self.page.evaluate('[...document.querySelectorAll("img")].map(e=>e.getAttribute("loading"))'),['eager','eager'])
+
+    def test_zero_size_other_resource_is_not_accepted_for_restore(self):
+        self.run_loading();self.page.wait_for_function('document.querySelector("img").naturalWidth>0');self.add_loaded_copy(foreign=True)
+        self.assertEqual(self.run_loading('restore')['error'],'BACKGROUND_IMAGE_RESOURCE_CHANGED')
+
+    def test_replacement_element_cannot_use_original_restore_nonce(self):
+        self.run_loading();self.page.wait_for_function('document.querySelector("img").naturalWidth>0')
+        self.page.evaluate('()=>{const e=document.querySelector("img");e.replaceWith(e.cloneNode())}')
+        self.page.wait_for_function('document.querySelector("img").naturalWidth>0')
+        self.assertEqual(self.run_loading('restore')['error'],'BACKGROUND_IMAGE_RESTORE_SCOPE_CHANGED')
+
     def test_already_decoded_current_image_needs_no_loading_mutation(self):
         self.run_loading();self.page.wait_for_function('document.querySelector("img").naturalWidth>0');self.run_loading('restore')
         n=len(self.f.requests);r=self.run_loading(token='f'*32)

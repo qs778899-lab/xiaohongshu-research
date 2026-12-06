@@ -66,8 +66,23 @@ def active_image(state,source_urls):
     require(state.get('kind')=='image' and not state.get('mediaEvidence',{}).get('videos')
         and not state.get('mediaEvidence',{}).get('backgrounds'),'BACKGROUND_CAROUSEL_IMAGE_ONLY')
     images=state.get('mediaEvidence',{}).get('images',[])
-    require(len(images)==1,'BACKGROUND_CAROUSEL_SINGLE_IMAGE_REQUIRED')
-    image=images[0];url=image.get('src')
+    if len(images)>1:
+        visible=[i for i in images if i.get('visible') is True
+            and i.get('rect',{}).get('width',0)>0 and i.get('rect',{}).get('height',0)>0]
+        require(len(visible)==1,'BACKGROUND_CAROUSEL_SINGLE_IMAGE_REQUIRED')
+        image=visible[0]
+        # The platform may add a decoded, zero-size copy after normal loading.
+        # Other resources or a second rendered image are still ambiguous.
+        require(all(i is image or (i.get('visible') is False
+            and i.get('rect',{}).get('width')==0 and i.get('rect',{}).get('height')==0
+            and i.get('src')==image.get('src') and i.get('complete') is True
+            and i.get('naturalWidth')==image.get('naturalWidth')
+            and i.get('naturalHeight')==image.get('naturalHeight')) for i in images),
+            'BACKGROUND_CAROUSEL_SINGLE_IMAGE_REQUIRED')
+    else:
+        require(len(images)==1,'BACKGROUND_CAROUSEL_SINGLE_IMAGE_REQUIRED')
+        image=images[0]
+    url=image.get('src')
     require(url in source_urls,'BACKGROUND_CAROUSEL_OBSERVED_IMAGE_REQUIRED')
     require(image.get('loaded') is True and image.get('complete') is True
         and type(image.get('naturalWidth')) is int and image['naturalWidth']>0
