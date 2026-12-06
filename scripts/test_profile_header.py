@@ -51,14 +51,14 @@ class ProfileHeaderTests(unittest.TestCase):
         self.binding['web_validation']={'uid':UID,'context_id':self.binding['context_id'],'snapshot':'synthetic-source'}
         self.driver=HeaderFake();self.failures=[]
     def tearDown(self):self.f.tearDown()
-    def collect(self,tid=None):
+    def collect(self,tid=None,links=False):
         args={'expectedPath':'/user/profile/'+PROFILE}
         if self.binding.get('background_text_collection') is True:args['backgroundText']=True
         with patch.object(b,'load_binding',return_value=self.binding),patch.object(b,'Driver',return_value=self.driver),\
              patch.object(b,'lease',granted),patch.object(h,'browser_turn',turn),\
              patch.object(b,'prepare_target',return_value=(URL,'detail',args)),patch.object(b,'save_binding'),\
              patch.object(b,'save_failure',side_effect=lambda *args:self.failures.append(args)),patch.object(h.time,'sleep'):
-            return h.collect(self.project.path,'test',tid or self.tid)
+            return h.collect(self.project.path,'test',tid or self.tid,links=links)
     def test_real_header_source_does_not_clear_or_advance_author_task(self):
         before=self.project.db.execute('select payload,status from tasks where id=?',(self.tid,)).fetchone()
         result=self.collect();self.assertTrue(result['review_required']);self.assertFalse(result['author_history_complete'])
@@ -93,5 +93,86 @@ class ProfileHeaderTests(unittest.TestCase):
     def test_repository_project_is_refused_before_any_browser_read(self):
         with self.assertRaises(xp.legacy.ResearchError):h.collect(Path(b.__file__).parent.parent,'test',self.tid)
         self.assertEqual(self.driver.reads,0)
+
+class LinksFake(HeaderFake):
+    def __init__(self):super().__init__();self.overrides={};self.actions=[]
+    def call(self,action,binding=None,role=None,**fields):
+        self.actions.append(action)
+        if action=='profile_links':
+            self.reads+=1
+            if self.error:raise b.BridgeError(self.error)
+            return dict(kind='rendered_public_profile_note_links_v1',profile_id=PROFILE,uid=self.uid,url=URL,
+                readOnly=True,scope='currently_rendered_profile_note_candidates_only',selected_tab='笔记',
+                author_history_read=False,semantic_reviewed=False,traversal_performed=False,
+                items=[dict(note_id='5'*24,url='https://www.xiaohongshu.com/explore/'+'5'*24,
+                            text='Synthetic follow-up',text_truncated=False)],**self.overrides)
+        return super().call(action,binding,role,**fields)
+
+class ProfileNoteLinkTests(ProfileHeaderTests):
+    def setUp(self):super().setUp();self.driver=LinksFake()
+    def test_candidates_do_not_mutate_author_fault_cursor_or_status(self):
+        before=self.project.task(self.tid)
+        result=self.collect(links=True);raw=json.loads(Path(result['source']['file']).read_text())
+        self.assertEqual(raw['kind'],'profile_note_links_capture_v1')
+        self.assertEqual(len(raw['data']['items']),1);self.assertFalse(raw['author_history_complete'])
+        self.assertEqual(before,self.project.task(self.tid));self.assertEqual(self.driver.reads,1)
+    def test_link_access_stop_is_saved_and_never_retried(self):
+        self.driver.error='ACCESS_STOP';before=self.project.task(self.tid)
+        with self.assertRaisesRegex(b.BridgeError,'ACCESS_STOP'):self.collect(links=True)
+        self.assertEqual(self.driver.reads,1);self.assertEqual(len(self.failures),1)
+        self.assertEqual(before,self.project.task(self.tid))
+    def test_loading_links_are_bounded_and_fault_survives(self):
+        self.driver.error='PROFILE_LINKS_NOT_READY';before=self.project.task(self.tid)
+        with self.assertRaisesRegex(b.BridgeError,'PROFILE_LINKS_NOT_READY'):self.collect(links=True)
+        self.assertEqual(self.driver.reads,3);self.assertEqual(before,self.project.task(self.tid))
+    def test_loading_link_observations_allow_listing_hydration_time(self):
+        self.driver.error='PROFILE_LINKS_NOT_READY'
+        with patch.object(h.time,'sleep') as wait:
+            # Keep the real collect path; the usual test helper replaces sleep.
+            with patch.object(b,'load_binding',return_value=self.binding),patch.object(b,'Driver',return_value=self.driver),\
+                 patch.object(b,'lease',granted),patch.object(h,'browser_turn',turn),\
+                 patch.object(b,'prepare_target',return_value=(URL,'detail',{'expectedPath':'/user/profile/'+PROFILE,'backgroundText':True})),\
+                 patch.object(b,'save_binding'),patch.object(b,'save_failure'):
+                with self.assertRaisesRegex(b.BridgeError,'PROFILE_LINKS_NOT_READY'):
+                    h.collect(self.project.path,'test',self.tid,links=True)
+            self.assertEqual([x.args for x in wait.call_args_list],[(10,),(10,)])
+    def test_rejects_bad_link_payload_without_archiving_success(self):
+        good=dict(note_id='5'*24,url='https://www.xiaohongshu.com/explore/'+'5'*24,
+                  text='Synthetic',text_truncated=False)
+        for items in [[dict(good,url='https://example.com/explore/'+'5'*24)],
+                      [dict(good,url='https://www.xiaohongshu.com/user/profile/'+'9'*24+'/'+'5'*24)],
+                      [dict(good,text='x'*2001)],[good,good],[good]*51]:
+            with self.subTest(items=len(items)):
+                # Use a complete fake response and change only its candidate list.
+                original=self.driver.call
+                def changed(action,*args,**kwargs):
+                    value=original(action,*args,**kwargs)
+                    if action=='profile_links':value['items']=items
+                    return value
+                with patch.object(self.driver,'call',side_effect=changed):
+                    with self.assertRaisesRegex(b.BridgeError,'PROFILE_HEADER_UNCONFIRMED'):self.collect(links=True)
+    def test_real_preparation_never_activates_hidden_owned_profile(self):
+        self.driver.visible=False;self.binding['tabs']['detail']['owned']=True
+        self.binding['foreground_window_roles']=[];before=self.project.task(self.tid)
+        with patch.object(b,'load_binding',return_value=self.binding),patch.object(b,'Driver',return_value=self.driver),\
+             patch.object(b,'lease',granted),patch.object(h,'browser_turn',turn),patch.object(b,'save_binding'),\
+             patch.object(b,'save_failure'),patch.object(h.time,'sleep'):
+            result=h.collect(self.project.path,'test',self.tid,links=True)
+        self.assertTrue(result['review_required']);self.assertNotIn('activate',self.driver.actions)
+        self.assertNotIn('reload',self.driver.actions);self.assertEqual(before,self.project.task(self.tid))
+    def test_unicode_boundary_archives_but_lone_surrogate_is_rejected(self):
+        original=self.driver.call
+        for text,valid in [('x'*1999+'😀',True),('x'*1999+'\ud83d',False)]:
+            def changed(action,*args,**kwargs):
+                value=original(action,*args,**kwargs)
+                if action=='profile_links':value['items'][0]['text']=text
+                return value
+            with patch.object(self.driver,'call',side_effect=changed):
+                if valid:
+                    result=self.collect(links=True)
+                    self.assertEqual(json.loads(Path(result['source']['file']).read_text())['data']['items'][0]['text'],text)
+                else:
+                    with self.assertRaisesRegex(b.BridgeError,'PROFILE_HEADER_UNCONFIRMED'):self.collect(links=True)
+
 
 if __name__=='__main__':unittest.main()

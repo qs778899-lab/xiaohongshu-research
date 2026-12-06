@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import xhs_bridge as bridge
 import xhs_project as xp
@@ -28,7 +29,31 @@ def archive(project,value):
     return {'file':str(path),'sha256':digest}
 
 
-def collect(project,name,task_id):
+def note_links_confirmed(data,target):
+    if (data.get('kind')!='rendered_public_profile_note_links_v1' or
+            data.get('scope')!='currently_rendered_profile_note_candidates_only' or
+            data.get('selected_tab')!='笔记' or data.get('traversal_performed') is not False or
+            data.get('complete') not in (None,False) or not isinstance(data.get('items'),list)
+            or len(data['items'])>50):return False
+    seen=set()
+    for item in data['items']:
+        if not isinstance(item,dict):return False
+        note=item.get('note_id');url=item.get('url');text=item.get('text')
+        if (not isinstance(note,str) or not re.fullmatch('[a-f0-9]{24}',note) or note in seen or
+                not isinstance(url,str) or not isinstance(text,str) or len(text)>2000 or
+                re.search('[\ud800-\udfff]',text+url) or
+                type(item.get('text_truncated')) is not bool):return False
+        try:parsed=urlsplit(url)
+        except ValueError:return False
+        if (parsed.scheme!='https' or parsed.netloc!='www.xiaohongshu.com' or
+                parsed.path.rstrip('/') not in {'/explore/'+note,'/search_result/'+note,
+                                                '/user/profile/'+target+'/'+note} or
+                re.search(r'(?:^|&)error_code(?:=|&|$)',parsed.query)):return False
+        seen.add(note)
+    return True
+
+
+def collect(project,name,task_id,links=False):
     project=Path(project).resolve();xp.legacy.research_path(project)
     with batch_lock(project/'bridge'/'runner'):
       with xp.project_lock(project):
@@ -46,34 +71,37 @@ def collect(project,name,task_id):
             with browser_turn(project,b,lambda:bridge.lease(project,b),time.monotonic()+120,
                               project/'bridge'/'PAUSE') as keys:
                 try:
-                    url,role,args=bridge.prepare_target(db,b,driver,task,text_only=True)
+                    preparation={'text_only':True}
+                    if links:preparation['passive_profile']=True
+                    url,role,args=bridge.prepare_target(db,b,driver,task,**preparation)
                     before=bridge.verify_tab(driver,b,role)
                     background=args.get('backgroundText') is True
                     if not background and before.get('visible') is not True:
                         raise bridge.BridgeError('TARGET_NOT_VISIBLE')
                     for attempt in range(3):
                         try:
-                            data=driver.call('profile_header',b,role,profileId=target,
+                            data=driver.call('profile_links' if links else 'profile_header',b,role,profileId=target,
                                              expectedPath=args['expectedPath'],backgroundText=background)
                             break
                         except bridge.BridgeError as exc:
-                            if exc.code not in {'PROFILE_HEADER_NOT_READY','CONTENT_LOADING','IDENTITY_UNCONFIRMED'} or attempt==2:raise
-                            time.sleep(1)
+                            if exc.code not in {'PROFILE_HEADER_NOT_READY','PROFILE_LINKS_NOT_READY','CONTENT_LOADING','IDENTITY_UNCONFIRMED'} or attempt==2:raise
+                            time.sleep(10 if links and exc.code in {'PROFILE_LINKS_NOT_READY','CONTENT_LOADING'} else 1)
                     after=bridge.verify_tab(driver,b,role)
                     if not background and after.get('visible') is not True:
                         raise bridge.BridgeError('TARGET_NOT_VISIBLE')
                     header=data.get('header') if isinstance(data,dict) else None
+                    content_confirmed=(note_links_confirmed(data,target) if links and isinstance(data,dict) else
+                        isinstance(header,dict) and isinstance(header.get('name'),str) and bool(header['name'].strip())
+                        and isinstance(header.get('bio'),(str,type(None))) and
+                        data.get('kind')=='rendered_public_profile_header_v1' and data.get('scope')=='public_profile_header_only')
                     if (not isinstance(data,dict) or data.get('profile_id')!=target or
-                            data.get('kind')!='rendered_public_profile_header_v1' or
-                            not isinstance(header,dict) or not isinstance(header.get('name'),str) or
-                            not header['name'].strip() or not isinstance(header.get('bio'),(str,type(None))) or
+                            not content_confirmed or
                             data.get('uid')!=b['account_uid'] or data.get('readOnly') is not True or
-                            data.get('scope')!='public_profile_header_only' or
                             data.get('author_history_read') is not False or data.get('semantic_reviewed') is not False):
                         raise bridge.BridgeError('PROFILE_HEADER_UNCONFIRMED')
                     if before['page']!=after['page'] or data.get('url')!=before['url'] or data['url']!=after['url']:
                         raise bridge.BridgeError('PROFILE_TARGET_CHANGED')
-                    source={'kind':'profile_header_capture_v1','observed_at':xp.legacy.now(),
+                    source={'kind':'profile_note_links_capture_v1' if links else 'profile_header_capture_v1','observed_at':xp.legacy.now(),
                             'task_id':task_id,'profile_id':target,'data':data,'reviewed':False,
                             'author_task_unchanged':True,'author_history_complete':False}
                     ref=archive(project,source)
@@ -96,8 +124,9 @@ def collect(project,name,task_id):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--project',type=Path,required=True)
-    p.add_argument('--binding',required=True);p.add_argument('--task',required=True);a=p.parse_args()
-    try:result=collect(a.project,a.binding,a.task)
+    p.add_argument('--binding',required=True);p.add_argument('--task',required=True)
+    p.add_argument('--links',action='store_true',help='Inventory current rendered note links without paging or completing author history');a=p.parse_args()
+    try:result=collect(a.project,a.binding,a.task,links=a.links)
     except xp.legacy.ResearchError as exc:
         print(json.dumps({'ok':False,'code':getattr(exc,'code','PROFILE_READ_BLOCKED')}));return 1
     print(json.dumps(result,ensure_ascii=False));return 0

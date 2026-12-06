@@ -1394,14 +1394,18 @@ def background_text_allowed(binding,stage):
     return binding.get('background_text_collection') is True and stage in DOM_TEXT_STAGES
 
 
-def prepare_target(project,b,driver,task,*,text_only=False):
+def prepare_target(project,b,driver,task,*,text_only=False,passive_profile=False):
     if task.get('payload',{}).get('target') in b.get('manual_excluded_note_ids',[]):
         raise BridgeError('ORIGINAL_NOTE_ACCESS_UNRESOLVED')
     p=task['payload'];stage=p['stage'];role='search' if stage=='search' else 'detail'
+    if passive_profile and (stage!='author' or text_only is not True or
+            not background_text_allowed(b,stage) or b.get('tabs',{}).get(role,{}).get('owned') is not True or
+            authorized_window_mode(b,role)=='foreground'):
+        raise BridgeError('PASSIVE_PROFILE_BACKGROUND_ROLE_REQUIRED')
     url=observed_url(project.path,task)
     try:meta=verify_tab(driver,b,role)
     except BridgeError as exc:
-        if exc.code!='TARGET_MISSING':raise
+        if exc.code!='TARGET_MISSING' or passive_profile:raise
         meta=recover_owned_role(project.path,b['binding_name'],b,driver,role)
     args={'stage':stage,'expectedPath':urlparse(url).path}
     if stage=='search':args['query']=p['target']
@@ -1409,7 +1413,7 @@ def prepare_target(project,b,driver,task,*,text_only=False):
     # Lazy grids and comment pagination may not render in an inactive tab. Select only the
     # collector-owned role before navigation/reading, never a borrowed user tab
     # or its OS window. This is normal target preparation, not a fault retry.
-    if (text_only and background_text_allowed(b,stage) and stage in {'search','author','roots','replies'}
+    if (not passive_profile and text_only and background_text_allowed(b,stage) and stage in {'search','author','roots','replies'}
             and b['tabs'][role].get('owned') is True and meta.get('visible') is False and not owned_foreground):
         selected=driver.call('activate',b,role)
         if selected.get('activated')!=meta['page'] or selected.get('windowFocusRequested') is not False:
