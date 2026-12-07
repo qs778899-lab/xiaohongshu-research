@@ -14,6 +14,8 @@
 
 ## 接口
 
+浏览器通道支持 `general`、`latest` 和 `popular` 三种笔记排序。历史原生任务中的其他排序（包括 `most_commented`）保留原值与已审来源；采集前记为 `SEARCH_SORT_UNSUPPORTED` 局部缺口，不导航、不套用其他排序，也不中断同批其他可执行任务。缺口解除与实际搜索末尾仍需各自验证。
+
 命令均以实际 Python、skill 和项目路径运行：
 
 ```text

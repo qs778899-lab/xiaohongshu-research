@@ -67,6 +67,50 @@ class BridgeTests(unittest.TestCase):
 
     def tearDown(self):self.project.close();self.patch.stop();self.tmp.cleanup()
 
+    def test_unsupported_historical_sort_never_prepares_or_fast_captures(self):
+        task = {'payload': {'stage': 'search', 'target': 'Synthetic person',
+                            'sort': 'most_commented'}}
+        for fast in (False, True):
+            driver = Fake()
+            with patch.object(b, 'prepare_target') as prepare, \
+                 patch('xhs_fast_capture.capture_current_body') as capture:
+                with self.assertRaisesRegex(b.BridgeError, '^SEARCH_SORT_UNSUPPORTED$'):
+                    b.collect_one(self.project, self.binding, driver, task, fast_mode=fast)
+            prepare.assert_not_called()
+            capture.assert_not_called()
+            self.assertEqual(driver.calls, [])
+
+    def test_unsupported_sort_direct_preparation_keeps_binding_unchanged(self):
+        task = {'payload': {'stage': 'search', 'target': 'Synthetic person',
+                            'sort': 'most_commented'}}
+        before = copy.deepcopy(self.binding)
+        driver = Fake()
+        with self.assertRaisesRegex(b.BridgeError, '^SEARCH_SORT_UNSUPPORTED$'):
+            b.prepare_target(self.project, self.binding, driver, task, text_only=True)
+        self.assertEqual(driver.calls, [])
+        self.assertEqual(self.binding, before)
+
+    def test_unsupported_sort_cannot_start_pagination_repair(self):
+        task = {'payload': {'stage': 'search', 'target': 'Synthetic person',
+                            'sort': 'most_commented', 'bridge': {'fault': {
+                                'code': 'PAGINATION_STALLED', 'recovery': {}}}}}
+        before = copy.deepcopy(task)
+        driver = Fake()
+        with self.assertRaisesRegex(b.BridgeError, '^SEARCH_SORT_UNSUPPORTED$'):
+            b.repair_pagination(self.project, self.binding, driver, task)
+        self.assertEqual(driver.calls, [])
+        self.assertEqual(task, before)
+
+    def test_supported_sort_labels_preserve_distinct_semantics(self):
+        self.assertEqual([b.search_sort_label({'sort': v}) for v in
+                          ['general', 'latest', 'popular']], ['综合', '最新', '最多点赞'])
+
+    def test_unknown_or_malformed_sort_is_typed_not_silently_defaulted(self):
+        for value in [None, '', 'future_sort', ' popular ', [], {}, True]:
+            with self.subTest(value=value), \
+                 self.assertRaisesRegex(b.BridgeError, '^SEARCH_SORT_UNSUPPORTED$'):
+                b.search_sort_label({'sort': value})
+
     def test_empty_initial_owned_home_is_loading_but_never_identity_proof(self):
         self.binding['tabs']['detail'].update(state='created',last_url='https://www.xiaohongshu.com/explore')
         driver=Fake('')

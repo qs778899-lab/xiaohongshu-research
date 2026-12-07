@@ -125,6 +125,51 @@ class GuardReasonTests(unittest.TestCase):
         self.assertTrue(fault['hold'])
         self.assertEqual(self.binding['last_error']['code'], 'SORT_UNCONFIRMED')
 
+    def test_unsupported_sort_holds_only_that_task_and_continues_selected_work(self):
+        task = self.p.task(self.tid)
+        task['payload']['sort'] = 'most_commented'
+        task['payload']['bridge'] = {'cursor': {'scrollTop': 42},
+                                     'observed_note_ids': ['2'*24]}
+        self.p.db.execute('UPDATE tasks SET payload=? WHERE id=?',
+                          (xp.dumps(task['payload']), self.tid))
+        self.p.db.commit()
+        manifest = self.root / 'second.json'
+        manifest.write_text(json.dumps({'units': [{
+            'stage': 'search', 'target': 'Another synthetic person', 'sort': 'general',
+            'sources': [str(self.root / 'scope.json')], 'next': 'Read actual cards'}]}))
+        second = native.import_manifest(self.p, manifest)['task_ids'][0]
+        original = bridge.collect_one
+        visited = []
+
+        def collect(project, binding, driver, current, **kwargs):
+            visited.append(current['id'])
+            if current['id'] == self.tid:
+                return original(project, binding, driver, current, **kwargs)
+            return {'synthetic_ready': True}
+
+        stop, grant = self.stop.read_bytes(), self.grant.read_bytes()
+        with patch.object(bridge, 'load_binding', return_value=self.binding), \
+             patch.object(bridge, 'Driver', return_value=self.driver), \
+             patch.object(bridge, 'lease', lambda *args: nullcontext([])), \
+             patch.object(bridge, 'save_binding'), \
+             patch.object(bridge, 'collect_one', side_effect=collect), \
+             patch.object(bridge.time, 'sleep'):
+            result = bridge.work(self.p.path, 'test', units=2, max_seconds=30,
+                                 interval=3, task_ids=[self.tid, second], fast_mode=True)
+        self.assertEqual(visited, [self.tid, second])
+        self.assertEqual(result['processed_units'], 2)
+        self.assertNotEqual(result['event'], 'blocked')
+        after = self.p.task(self.tid)
+        self.assertEqual(after['status'], 'pending')
+        self.assertEqual(after['payload']['sort'], 'most_commented')
+        self.assertEqual(after['payload']['bridge']['cursor'], {'scrollTop': 42})
+        self.assertEqual(after['payload']['bridge']['observed_note_ids'], ['2'*24])
+        self.assertEqual(after['payload']['bridge']['fault']['code'], 'SEARCH_SORT_UNSUPPORTED')
+        self.assertTrue(after['payload']['bridge']['fault']['hold'])
+        self.assertFalse(after['payload']['bridge'].get('awaiting_review'))
+        self.assertEqual(self.stop.read_bytes(), stop)
+        self.assertEqual(self.grant.read_bytes(), grant)
+
 
 if __name__ == '__main__':
     unittest.main()

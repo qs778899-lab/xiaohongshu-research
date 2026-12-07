@@ -36,6 +36,15 @@ class BridgeError(legacy.ResearchError):
         super().__init__(code)
 
 
+def search_sort_label(payload):
+    """Keep unsupported historical sorts local; never substitute another sort."""
+    labels = {'general': '综合', 'latest': '最新', 'popular': '最多点赞'}
+    value = payload.get('sort')
+    if not isinstance(value, str) or value not in labels:
+        raise BridgeError('SEARCH_SORT_UNSUPPORTED')
+    return labels[value]
+
+
 def classify_note_error(url,navigation_intent):
     """Conservative offline diagnosis only; it never grants access or changes STOP."""
     blocked={'classification':'ACCESS_STOP','collection_permitted':False,'retry_allowed':False,
@@ -1395,6 +1404,7 @@ def background_text_allowed(binding,stage):
 
 
 def prepare_target(project,b,driver,task,*,text_only=False,passive_profile=False):
+    if task.get('payload',{}).get('stage')=='search':search_sort_label(task['payload'])
     if task.get('payload',{}).get('target') in b.get('manual_excluded_note_ids',[]):
         raise BridgeError('ORIGINAL_NOTE_ACCESS_UNRESOLVED')
     p=task['payload'];stage=p['stage'];role='search' if stage=='search' else 'detail'
@@ -1473,6 +1483,7 @@ def prepare_target(project,b,driver,task,*,text_only=False,passive_profile=False
 
 def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=None,discovered_reply_probe=None,fast_mode=False):
     p=task['payload'];stage=p['stage']
+    label=search_sort_label(p) if stage=='search' else None
     reply_marker=discovered_reply_probe or active_discovered_reply_scope(project,task)
     if (stage=='replies' and reply_marker is None
             and p.get('bridge',{}).get('discovered_reply_scope',{}).get('state')=='verified'):
@@ -1527,7 +1538,6 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
     else:
         data=fast_hit[3] if fast_hit else ready_capture(project,b,driver,role,args)
         if stage=='search':
-            label={'general':'综合','latest':'最新','popular':'最多点赞'}[p['sort']]
             if label not in data.get('selected',[]):
                 for attempt in range(2):
                     action=driver.call('advance',b,role,sort=p['sort'],**args)
@@ -1602,7 +1612,7 @@ def collect_one(project,b,driver,task,force_advance=False,*,root_repair_probe=No
 
 
 LOCAL_FAULTS={'CONTENT_LOADING','CONTENT_LOADING_AFTER_SINGLE_RELOAD','SCROLL_CONTAINER_UNAVAILABLE','BACKGROUND_LAYOUT_UNSETTLED',
-    'SORT_UNCONFIRMED','SORT_CONTROL_UNAVAILABLE','OBSERVED_SOURCE_URL_REQUIRED','DEEP_READ_FAILED',
+    'SORT_UNCONFIRMED','SORT_CONTROL_UNAVAILABLE','SEARCH_SORT_UNSUPPORTED','OBSERVED_SOURCE_URL_REQUIRED','DEEP_READ_FAILED',
     'COMMENT_PAGINATION_STALLED',COMMENT_BODY_GAP_FAULT,'TARGET_NOT_VISIBLE','TARGET_VISIBILITY_UNCONFIRMED',
     'MEDIA_CONTAINER_UNAVAILABLE','MEDIA_INDEX_UNCONFIRMED','MEDIA_CONTROL_UNAVAILABLE','MEDIA_EMPTY_OR_UNLOADED','MEDIA_ACTIVATION_UNCONFIRMED','MEDIA_IDENTITY_UNCONFIRMED','MEDIA_WARMUP_UNCONFIRMED','MEDIA_POSITION_CHANGED','MEDIA_SELECTION_UNCONFIRMED','VIDEO_REQUIRES_REVIEW'}
 
@@ -2297,6 +2307,7 @@ def verify_local_fix(project,name,task_id,basis):
 
 def repair_pagination(project,b,driver,task):
     """One persisted activation and reload per stalled cycle, under the same account lease."""
+    label=search_sort_label(task['payload']) if task['payload'].get('stage')=='search' else None
     p=task['payload'];progress=p['bridge'];fault=progress['fault'];rec=fault.setdefault('recovery',{})
     role='search' if p['stage']=='search' else 'detail'
     url=observed_url(project.path,task);args={'stage':p['stage'],'expectedPath':urlparse(url).path}
@@ -2313,7 +2324,6 @@ def repair_pagination(project,b,driver,task):
         project.db.execute('UPDATE tasks SET payload=? WHERE id=?',(xp.dumps(p),task['id']));project.db.commit()
         driver.call(action,b,role);time.sleep(1)
         if p['stage']=='search':
-            label={'general':'综合','latest':'最新','popular':'最多点赞'}[p['sort']]
             check=ready_capture(project,b,driver,role,args)
             if label not in check.get('selected',[]):
                 for attempt in range(2):
