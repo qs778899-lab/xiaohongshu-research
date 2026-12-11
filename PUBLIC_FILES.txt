@@ -218,3 +218,5 @@ scripts/xhs_search_ab.py
 scripts/xhs_source404_recovery.py
 scripts/xhs_continue_background.py
 scripts/test_continue_background.py
+scripts/xhs_unnamed_pool.py
+scripts/test_automation_v28.py

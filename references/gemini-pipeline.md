@@ -65,16 +65,22 @@ export GEMINI_API_KEY="your-api-key"
 
 常用可选开关：
 - `--round ROUND_ID`：限定固定轮次范围，严格禁止自动扩新查询词（新词仅记入 `gemini/discoveries.json` 供下轮评估）。
-- `--task-list TASKS.json`：限定本次只采集显式清单内的任务 ID。
+- `--task-list TASKS.json`：限定本次只采集或导出显式清单内的任务 ID；同时兼容纯 ID 数组 `["native-..."]` 与 `xhs_native.py import` 直接输出的 `{"task_ids": [...]}` 对象。
 - `--search-round-robin --max-pages-per-search N`：在单次长驻驱动进程内跨多组关键词公平轮转（如每词采 1 屏即切换下一词），避免单个关键词独占连续多屏预算或外层脚本重复启停子进程（`xhs_batch.py work` 同步支持）。
+- `--cooldown-every N --cooldown-seconds S`：每采集 N 个单元自动插入有抖动的礼貌冷却停顿（默认 `12` 单元 / `18s`，`0` 禁用）。
 - `--auto-expand-queries --max-expanded-queries 5`：仅在非固定轮次的开放深查下启用，自动把高频新发现查询词按上限加入三排序搜索队列。
 - `--include-media`：同步对已捕获的轮播图 PNG 发起 Gemini Vision 逐张审读（仅当前台满足视觉守卫时采集截图；遇后台不可见保留缺口，不阻断文字流）。
 - `--mode review-only`：完全离线，不连接 Chrome，仅用 Gemini 并发消化积压的未审快照和图片。
 
+队列卫生与源链接修复：
+- 导入 manifest 前先用只读预检 `check-manifest --manifest M.json`，按 SQLite `entity_key`（含 `native_scope_migrations`）去重，并提前预警同帖 `body` 仍有未审快照时的 `roots`/`replies` 入队冲突（避免后续 `commit-review-batch` 触发 `Unreviewed entity versions outside packet`）。
+- 运行前默认调用 `repair-observed-urls`：自动为缺少来源的任务补挂 `bridge/raw` 中已捕获链接，并将仅有 `/search_result/<id>` 或空 `xsec_source=` 的待查任务自动升级为已捕获的带签名 `/explore/<id>` 规范链接。
+- 从已捕获评论快照中按配置规则挖掘未具名亲历者并生成 `author` 队列，可使用 `mine-unnamed-pool --config CFG.json --out-pool POOL.json [--out-manifest MANIFEST.json]`。
+
 快照增强与只读诊断：
 - `author` 阶段自动同步提取已渲染的公开主页信息 `profile`（昵称、公开简介、标签与互动计数），随 `export-review-batch` 一并导出，减少单独补读简介的往返请求。
 - `body` 阶段自动提取正文页可见发布／编辑日期字段 `publishDate`，避免人工逐条补查或根据笔记 ID 推算日期。
-- 触发 `ACCESS_STOP` 时，在保持共享 `STOP.json` 严格熔断不变的前提下，额外将无凭据的结构化触发类型（`captcha_path` / `login_path` / `error_code_param` / `restricted_dialog` 与 `pathname`）写入项目 `bridge/last-access-stop.json`，便于事后分流排障。
+- 触发 `ACCESS_STOP`（含登录验证、风险提示页 `security_risk_page` 等）时，在保持共享 `STOP.json` 严格熔断不变的前提下，额外将无凭据的结构化触发类型写入项目 `bridge/last-access-stop.json`，便于事后分流排障。
 
 ## 运行模式 2：`agent-hybrid`（零额外 API Key + Antigravity `run_workflow`）
 
@@ -86,12 +92,18 @@ export GEMINI_API_KEY="your-api-key"
   --binding "$XHS_BINDING" --mode collect-only \
   --interval 5 --jitter 1.2 --max-review-backlog 20 --units 25
 
-# 2. 导出待审读批次包（每个评论包默认最多 150 条含完整父楼/回复对象上下文）
+# 2. 按阶段/任务清单导出待审读批次包（每个评论包默认最多 150 条含完整父楼/回复对象上下文，自动解析 author_uid）
 "$XHS_PY" scripts/xhs_gemini_pipeline.py --project "$XHS_PROJECT" export-review-batch \
-  --limit 8 --output "$XHS_PROJECT/gemini/batch-001.json"
+  --limit 8 [--stages search,body,roots] [--task-list TASKS.json] \
+  --output "$XHS_PROJECT/gemini/batch-001.json"
+
+# 2b. 可选：展开导出完整无截断 Markdown 原文视图（含评论 UID、父楼与正文日期）
+"$XHS_PY" scripts/xhs_gemini_pipeline.py render-review-batch \
+  --input "$XHS_PROJECT/gemini/batch-001.json" \
+  --output "$XHS_PROJECT/gemini/batch-001-readable.md"
 ```
 
-随后在 Antigravity 中用 `run_workflow` 对 `batch["tasks"]` 执行 `parallel(..., lambda t: agent(..., model="flash"))` 并行审读（图片任务直接用 `read_file` 查看 `media_items` 中的 PNG），汇总为 `{"results": [{"task_id": ..., "packet_id": ..., "review": ...}]}` 写入 `batch-001-results.json`，再提交校验与入库：
+随后在 Antigravity 中用 `run_workflow` 对 `batch["tasks"]` 执行 `parallel(..., lambda t: agent(..., model="flash"))` 并行审读（图片任务直接用 `read_file` 查看 `media_items` 中的 PNG），汇总为 `{"results": [{"task_id": "...", "packet_id": "...", "review": {...}}]}` 写入 `batch-001-results.json`（`roots`/`replies` 省略 `reviewed_entity_ids` 时默认按当前 packet 全部实体自动补全），再提交校验与入库：
 
 ```sh
 # 3. 经同一套防幻觉校验器校验并提交合规回执 + 自动入队高价值下游任务

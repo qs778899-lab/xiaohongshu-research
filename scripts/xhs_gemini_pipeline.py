@@ -102,14 +102,19 @@ def _extract_cards_from_packet(packet: dict) -> list[dict]:
             if dedupe_key in seen:
                 continue
             seen.add(dedupe_key)
+            raw_title = (card.get('title') or '').strip()
+            raw_text = card.get('text') or ''
+            if not raw_title and raw_text:
+                first_line = next((ln.strip() for ln in str(raw_text).splitlines() if ln.strip()), '')
+                raw_title = first_line[:120]
             cards.append({
                 'note_id': nid,
                 'locator': locator,
                 'sha256': h,
                 'url': url,
                 'source_file': str(raw_path),
-                'text': card.get('text') or '',
-                'title': card.get('title') or '',
+                'text': raw_text,
+                'title': raw_title,
                 'author': card.get('author') or '',
             })
     return cards
@@ -151,8 +156,11 @@ def _read_unreviewed_media_items(db: xp.Project, task: dict) -> list[dict]:
 
 
 def find_reviewable_tasks(db: xp.Project, *, round_id: str | None = None,
-                          include_media: bool = False, skip_ids: set[str] | None = None) -> list[dict]:
+                          include_media: bool = False, skip_ids: set[str] | None = None,
+                          task_ids: set[str] | list[str] | None = None,
+                          stages: set[str] | None = None) -> list[dict]:
     skip = skip_ids or set()
+    selected = set(task_ids) if task_ids is not None else None
     allowed = set(rounds.task_ids(db, round_id)) if round_id else None
     dispatch = native.dispatch_snapshot(db)
     candidates = []
@@ -160,10 +168,14 @@ def find_reviewable_tasks(db: xp.Project, *, round_id: str | None = None,
         tid = row['id']
         if tid in skip or (allowed is not None and tid not in allowed):
             continue
+        if selected is not None and tid not in selected:
+            continue
         task = db.task(tid, native_dispatch=dispatch)
         p = task['payload']
         stage = p.get('stage')
         if stage not in STAGE_REVIEW_ORDER:
+            continue
+        if stages is not None and stage not in stages:
             continue
         if stage == 'images' and not include_media:
             continue
@@ -201,13 +213,13 @@ def _update_discoveries(project: Path, *, task_id: str, stage: str, source_hashe
 
 
 def auto_attach_observed_sources(project: Path, *, task_ids: list[str] | None = None) -> dict:
-    """Attach already-captured raw snapshots to pending non-search tasks missing an observed URL."""
+    """Attach or upgrade observed URLs from already-captured raw snapshots for pending non-search tasks."""
     project = Path(project).resolve()
     raw_dir = project / 'bridge' / 'raw'
     if not raw_dir.is_dir() or raw_dir.is_symlink():
-        return {'attached': 0, 'items': []}
+        return {'attached': 0, 'upgraded': 0, 'items': []}
     selected = set(task_ids) if task_ids is not None else None
-    needing: list[tuple[str, str, str]] = []
+    needing: list[tuple[str, str, str, tuple[int, int, int]]] = []
     with xp.project_lock(project):
         db = _open_project(project)
         try:
@@ -225,25 +237,28 @@ def auto_attach_observed_sources(project: Path, *, task_ids: list[str] | None = 
                 fault = (p.get('bridge') or {}).get('fault') or {}
                 if fault.get('hold') and fault.get('code') != 'OBSERVED_SOURCE_URL_REQUIRED':
                     continue
+                current_rank = (-1, -1, -1)
                 if fault.get('code') != 'OBSERVED_SOURCE_URL_REQUIRED':
                     try:
-                        bridge.observed_url(project, task)
-                        continue
+                        cur_url = bridge.observed_url(project, task)
+                        current_rank = bridge.observed_url_rank(cur_url, stage, target)
                     except bridge.BridgeError:
-                        pass
-                needing.append((tid, stage, target))
+                        current_rank = (-1, -1, -1)
+                if current_rank >= (1, 2, 1):
+                    continue
+                needing.append((tid, stage, target, current_rank))
         finally:
             db.close()
     if not needing:
-        return {'attached': 0, 'items': []}
+        return {'attached': 0, 'upgraded': 0, 'items': []}
     raw_files = sorted(
         (fp for fp in raw_dir.iterdir() if fp.is_file() and not fp.is_symlink() and fp.suffix == '.json'),
         key=lambda fp: fp.stat().st_mtime,
         reverse=True,
     )
-    wanted_targets = {target for _, _, target in needing}
-    # Index candidate raw files mentioning any wanted target ID (signed URL preferred).
-    best_source: dict[tuple[str, str], tuple[int, Path]] = {}
+    wanted_targets = {target for _, _, target, _ in needing}
+    # Index candidate raw files mentioning any wanted target ID (canonical signed URL preferred).
+    best_source: dict[tuple[str, str], tuple[tuple[int, int, int], Path]] = {}
     for fp in raw_files:
         try:
             text = fp.read_text(encoding='utf-8')
@@ -256,32 +271,32 @@ def auto_attach_observed_sources(project: Path, *, task_ids: list[str] | None = 
             data = json.loads(text)
         except ValueError:
             continue
-        for tid, stage, target in needing:
+        for tid, stage, target, _ in needing:
             if target not in matched_targets:
                 continue
             key = (stage, target)
-            if key in best_source and best_source[key][0] == 2:
+            if key in best_source and best_source[key][0] >= (1, 2, 1):
                 continue
             obs = bridge.exact_target_observed_urls(data, stage, target)
             if not obs:
                 continue
-            has_token = any('xsec_token=' in o.get('normalized_url', '') for o in obs)
-            score = 2 if has_token else 1
+            score = max(bridge.observed_url_rank(o.get('normalized_url', ''), stage, target) for o in obs)
             if key not in best_source or score > best_source[key][0]:
                 best_source[key] = (score, fp)
     attached: list[dict] = []
-    for tid, stage, target in needing:
+    for tid, stage, target, current_rank in needing:
         hit = best_source.get((stage, target))
-        if not hit:
+        if not hit or hit[0] <= current_rank:
             continue
         try:
             res = bridge.attach_source(project, tid, str(hit[1]))
             attached.append({'task_id': tid, 'stage': stage, 'target': target,
                              'source_file': str(hit[1]), 'url': res.get('url', ''),
+                             'upgraded': current_rank != (-1, -1, -1),
                              'source_fault_resolved': res.get('source_fault_resolved', False)})
         except Exception:
             continue
-    return {'attached': len(attached), 'items': attached}
+    return {'attached': len(attached), 'upgraded': sum(1 for i in attached if i['upgraded']), 'items': attached}
 
 
 def _enqueue_downstream(db: xp.Project, project: Path, *, stage: str, task: dict,
@@ -695,6 +710,7 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                  search_round_robin: bool = False, max_pages_per_search: int | None = None,
                  max_pages_per_thread: int | None = None,
                  allow_unsettled_page1: bool = False,
+                 cooldown_every: int = 12, cooldown_seconds: float = 18.0,
                  auto_attach_sources: bool = True, auto_recheck: bool = True,
                  deep_options: dict | None = None, client: gc.GeminiClient | None = None,
                  driver=None, emit=None, clock=time.monotonic, sleep=time.sleep) -> dict:
@@ -703,6 +719,8 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
         raise legacy.ResearchError('Mode must be api-async, collect-only, or review-only')
     if not 1 <= units <= 500 or not 1 <= max_seconds <= 7200 or interval < 3.0 or jitter < 0 or jitter > interval:
         raise legacy.ResearchError('Invalid pipeline budget or pacing interval')
+    if cooldown_every < 0 or cooldown_seconds < 0:
+        raise legacy.ResearchError('Invalid polite cooldown interval')
     if max_pages_per_search is not None and (not isinstance(max_pages_per_search, int) or not 1 <= max_pages_per_search <= 50):
         raise legacy.ResearchError('Invalid max_pages_per_search budget')
     if max_pages_per_thread is not None and (not isinstance(max_pages_per_thread, int) or not 1 <= max_pages_per_thread <= 50):
@@ -733,6 +751,7 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
         'findings_extracted': 0,
         'tasks_enqueued': 0,
         'backpressure_waits': 0,
+        'polite_cooldowns': 0,
         'stop_reason': '',
     }
 
@@ -988,6 +1007,11 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                     wait_s = max(3.0, interval + random.uniform(-jitter, jitter)) if jitter else interval
                     if r.get('local_gap') == 'CONTENT_LOADING':
                         wait_s = min(60.0, wait_s * 1.5)
+                    if cooldown_every > 0 and cooldown_seconds > 0 and stats['units_collected'] % cooldown_every == 0:
+                        cd_s = round(cooldown_seconds * random.uniform(0.8, 1.25), 2)
+                        stats['polite_cooldowns'] += 1
+                        record_event({'event': 'polite_cooldown', 'units_collected': stats['units_collected'], 'sleep_seconds': cd_s})
+                        wait_s += cd_s
                     deadline = clock() + wait_s
                     while clock() < deadline:
                         if pause_file.exists() or stop_event.is_set():
@@ -1028,7 +1052,9 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
 
 def export_review_batch(project: Path, output_path: Path, *, limit: int = 8,
                         round_id: str | None = None, include_media: bool = True,
-                        packet_limit: int = 150, overwrite: bool = False) -> dict:
+                        packet_limit: int = 150, overwrite: bool = False,
+                        task_ids: set[str] | list[str] | None = None,
+                        stages: set[str] | None = None) -> dict:
     """Export unread review packets for Antigravity run_workflow parallel subagent review."""
     project = Path(project).resolve()
     out = Path(output_path)
@@ -1037,7 +1063,8 @@ def export_review_batch(project: Path, output_path: Path, *, limit: int = 8,
     with xp.project_lock(project):
         db = _open_project(project)
         try:
-            tasks = find_reviewable_tasks(db, round_id=round_id, include_media=include_media)[:limit]
+            tasks = find_reviewable_tasks(db, round_id=round_id, include_media=include_media,
+                                          task_ids=task_ids, stages=stages)[:limit]
             items = []
             for task in tasks:
                 stage = task['payload']['stage']
@@ -1080,20 +1107,234 @@ def export_review_batch(project: Path, output_path: Path, *, limit: int = 8,
     return {'output': str(out), 'task_count': len(items), 'task_ids': [i['task_id'] for i in items]}
 
 
+def _format_comment_item_md(lines: list[str], item: dict, sources_map: dict, *, prefix: str = '-') -> None:
+    src_alias = item.get('source', '')
+    src_hash = sources_map.get(src_alias, '')
+    meta = [
+        f"id=`{item.get('id', '')}`",
+        f"locator=`{item.get('locator', '')}`",
+        f"sha256=`{src_hash}`",
+        f"author=`{item.get('author', '')}`",
+        f"uid=`{item.get('author_uid') or ''}`",
+    ]
+    if item.get('time'):
+        meta.append(f"time=`{item['time']}`")
+    if item.get('parent_id'):
+        meta.append(f"parent_id=`{item['parent_id']}`")
+    if item.get('reply_to'):
+        meta.append(f"reply_to=`{item['reply_to']}`")
+    if item.get('images'):
+        meta.append(f"images={len(item['images'])}")
+    lines.append(f"{prefix} {' | '.join(meta)}")
+    lines.append(f"  {item.get('text', '')}")
+
+
+def render_review_batch(batch_path: Path, output_path: Path | None = None, *, overwrite: bool = False) -> dict:
+    """Render an export-review-batch JSON file as complete verbatim Markdown without truncation."""
+    batch_file = Path(batch_path)
+    if batch_file.is_symlink() or not batch_file.is_file():
+        raise legacy.ResearchError('Existing regular batch JSON file required')
+    data = json.loads(batch_file.read_text(encoding='utf-8'))
+    tasks = data.get('tasks') if isinstance(data, dict) else None
+    if not isinstance(tasks, list):
+        raise legacy.ResearchError('Batch JSON requires a "tasks" list exported by export-review-batch')
+
+    lines = [
+        f"# 待审读批次全文视图 (tasks={len(tasks)})",
+        f"- project: `{data.get('project', '')}`",
+        f"- round_id: `{data.get('round_id') or ''}`",
+        f"- created_at: `{data.get('created_at', '')}`",
+        "",
+    ]
+    for idx, t in enumerate(tasks, 1):
+        stage = t.get('stage', '')
+        lines.append(
+            f"## [{idx}] stage=`{stage}` target=`{t.get('target', '')}` "
+            f"task_id=`{t.get('task_id', '')}` packet_id=`{t.get('packet_id', '')}`"
+        )
+        lines.append(f"- packet_file: `{t.get('packet_file', '')}`")
+        lines.append(f"- snapshot_hashes: `{json.dumps(t.get('snapshot_hashes') or [], ensure_ascii=False)}`")
+        if stage in {'search', 'author'}:
+            if isinstance(t.get('profile'), dict):
+                lines.append(f"- profile: `{json.dumps(t['profile'], ensure_ascii=False)}`")
+            for c_idx, card in enumerate(t.get('cards') or [], 1):
+                lines.append(
+                    f"  {c_idx}. locator=`{card.get('locator', '')}` note_id=`{card.get('note_id', '')}` "
+                    f"sha256=`{card.get('sha256', '')}` author=`{card.get('author', '')}` "
+                    f"title={json.dumps(card.get('title', ''), ensure_ascii=False)} url={card.get('url', '')}"
+                )
+                if card.get('text'):
+                    lines.append(f"     text: {card['text']}")
+        elif stage == 'body':
+            bs = t.get('body_snapshot') or {}
+            lines.append(f"- url: {bs.get('url', '')}")
+            lines.append(f"- publishDate: `{bs.get('publishDate', '')}`")
+            lines.append(f"- title: {bs.get('title', '')}")
+            lines.append(f"- authors: `{json.dumps(bs.get('authors') or [], ensure_ascii=False)}`")
+            lines.append(f"- media_count: {len(bs.get('media') or [])}")
+            lines.append("")
+            lines.append(bs.get('body') or '')
+        elif stage in {'roots', 'replies'}:
+            cr = t.get('compact_review') or {}
+            sources_map = cr.get('sources') or {}
+            for item in cr.get('items') or []:
+                _format_comment_item_md(lines, item, sources_map)
+            for label, ctx_key in (('parent_context', 'parent_context'), ('reply_target_context', 'reply_target_context')):
+                ctx = cr.get(ctx_key) or {}
+                if ctx:
+                    lines.append(f"- {label}:")
+                    for pid_key, versions in ctx.items():
+                        for ver in versions:
+                            cbody = ver.get('content') or {}
+                            synth = dict(cbody, id=pid_key, source=ver.get('source', ''), locator=ver.get('locator', ''))
+                            _format_comment_item_md(lines, synth, sources_map, prefix='  -')
+        elif stage == 'images':
+            for m in t.get('media_items') or []:
+                lines.append(
+                    f"- media_key=`{m.get('media_key', '')}` pos={m.get('position')} "
+                    f"sha256=`{m.get('sha256', '')}` comment_id=`{m.get('comment_id', '')}` file=`{m.get('file', '')}`"
+                )
+        lines.append("")
+
+    md = '\n'.join(lines)
+    if output_path is not None:
+        out = Path(output_path)
+        if out.is_symlink() or (out.exists() and not overwrite):
+            raise legacy.ResearchError('Render destination already exists; pass --overwrite or pick a unique file')
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(md, encoding='utf-8')
+        return {'output': str(out), 'task_count': len(tasks), 'chars': len(md)}
+    return {'task_count': len(tasks), 'markdown': md}
+
+
+def check_manifest(project: Path, manifest_path: Path) -> dict:
+    """Read-only check of a manifest against SQLite native tasks: deduplication and unreviewed body dependencies."""
+    project = Path(project).resolve()
+    mpath = Path(manifest_path)
+    manifest = xp.load(mpath)
+    units = manifest.get('units')
+    if not isinstance(units, list):
+        raise legacy.ResearchError('Manifest JSON requires a "units" list')
+
+    db = native.open_lookup_project(project)
+    try:
+        existing_by_key: dict[str, sqlite3.Row] = {}
+        for row in db.db.execute("SELECT id, entity_key, status, review_status FROM tasks WHERE kind='native'"):
+            existing_by_key[row['entity_key']] = row
+        migrations: dict[str, str] = {}
+        if db.db.execute("SELECT 1 FROM sqlite_master WHERE name='native_scope_migrations'").fetchone():
+            for row in db.db.execute("SELECT old_key, new_key FROM native_scope_migrations"):
+                migrations[row['old_key']] = row['new_key']
+                migrations[row['new_key']] = row['new_key']
+        body_unread_by_target: dict[str, list[dict]] = {}
+        for row in db.db.execute("SELECT id, status, review_status, payload FROM tasks WHERE kind='native' AND json_extract(payload, '$.stage')='body'"):
+            p = json.loads(row['payload'])
+            br = p.get('bridge') or {}
+            known = list(dict.fromkeys(br.get('hashes') or []))
+            reviewed = set(br.get('reviewed_hashes') or [])
+            unread = [h for h in known if h not in reviewed]
+            if unread or br.get('awaiting_review'):
+                body_unread_by_target.setdefault(p.get('target', ''), []).append({
+                    'body_task_id': row['id'],
+                    'status': row['status'],
+                    'review_status': row['review_status'],
+                    'unread_hashes': unread,
+                })
+    finally:
+        db.close()
+
+    new_units = []
+    existing_pending = []
+    existing_complete = []
+    existing_other = []
+    duplicate_keys_in_manifest = []
+    body_unreviewed_conflicts = []
+    seen_keys: dict[str, int] = {}
+
+    for idx, unit in enumerate(units):
+        stage = unit.get('stage')
+        target = unit.get('target')
+        sort = unit.get('sort', '')
+        raw_key = xp.dumps([stage, target, sort])
+        if raw_key in migrations:
+            stage = 'identity'
+        key_parts = [stage, target, sort]
+        if stage == 'search' and (unit.get('note_type') or unit.get('time_window')):
+            key_parts.append({'note_type': unit.get('note_type') or '', 'time_window': unit.get('time_window') or ''})
+        key = xp.dumps(key_parts)
+        if key in seen_keys:
+            duplicate_keys_in_manifest.append({'index': idx, 'first_index': seen_keys[key], 'stage': stage, 'target': target, 'sort': sort})
+        else:
+            seen_keys[key] = idx
+        info = {'index': idx, 'stage': stage, 'target': target, 'sort': sort, 'entity_key': key}
+        row = existing_by_key.get(key)
+        if row is None:
+            new_units.append(info)
+        else:
+            matched = {**info, 'task_id': row['id'], 'status': row['status'], 'review_status': row['review_status']}
+            if row['status'] == 'pending':
+                existing_pending.append(matched)
+            elif row['status'] == 'complete':
+                existing_complete.append(matched)
+            else:
+                existing_other.append(matched)
+        if stage in {'roots', 'replies'}:
+            for conflict in body_unread_by_target.get(target or '', []):
+                body_unreviewed_conflicts.append({
+                    'index': idx,
+                    'stage': stage,
+                    'target': target,
+                    **conflict,
+                })
+
+    return {
+        'project': str(project),
+        'total_units': len(units),
+        'new_count': len(new_units),
+        'existing_pending_count': len(existing_pending),
+        'existing_complete_count': len(existing_complete),
+        'existing_other_count': len(existing_other),
+        'new_units': new_units,
+        'existing_pending': existing_pending,
+        'existing_complete': existing_complete,
+        'existing_other': existing_other,
+        'duplicate_keys_in_manifest': duplicate_keys_in_manifest,
+        'body_unreviewed_conflicts': body_unreviewed_conflicts,
+        'safe_to_import_without_duplicates': not existing_pending and not existing_complete and not existing_other and not duplicate_keys_in_manifest,
+    }
+
+
 def commit_review_batch(project: Path, results_path: Path, *, auto_enqueue: bool = True,
                         round_id: str | None = None, model_label: str = 'antigravity-gemini-hybrid') -> dict:
     """Validate grounded results produced by Antigravity parallel agents and commit receipts."""
     project = Path(project).resolve()
     data = json.loads(Path(results_path).read_text(encoding='utf-8'))
-    results = data.get('results')
+    results = data.get('results') if isinstance(data, dict) else None
     if not isinstance(results, list):
-        raise legacy.ResearchError('Batch results file requires a results list')
+        raise legacy.ResearchError(
+            'Batch results file requires a top-level "results" list: '
+            '{"results": [{"task_id": "...", "packet_id": "...", "review": {...}}]}'
+        )
     committed_items = []
     errors = []
     for entry in results:
+        if not isinstance(entry, dict):
+            errors.append({
+                'task_id': None,
+                'code': 'SCHEMA_ERROR',
+                'detail': 'Each item in results must be an object with task_id, packet_id, and review.',
+            })
+            continue
         tid = entry.get('task_id')
         pid = entry.get('packet_id')
         review_body = entry.get('review')
+        if not isinstance(tid, str) or not tid or not isinstance(pid, str) or not pid or not isinstance(review_body, dict):
+            errors.append({
+                'task_id': tid if isinstance(tid, str) else None,
+                'code': 'SCHEMA_ERROR',
+                'detail': 'Each result requires string task_id, string packet_id, and object review.',
+            })
+            continue
         try:
             with xp.project_lock(project):
                 db = _open_project(project)
@@ -1135,7 +1376,14 @@ def commit_review_batch(project: Path, results_path: Path, *, auto_enqueue: bool
                                      'note_id': task['payload']['target'], 'reviewer': 'gemini', 'model': model_label}
                                     for f in body_res['findings']]
                     elif stage in {'roots', 'replies'}:
-                        comment_res = gc.validate_comment_packet_result(review_body, packet)
+                        normalized_body = dict(review_body) if isinstance(review_body, dict) else {}
+                        if not normalized_body.get('reviewed_entity_ids'):
+                            pkt_items = packet.get('items') or []
+                            normalized_body['reviewed_entity_ids'] = list(dict.fromkeys(
+                                it['entity_id'] for it in pkt_items
+                                if isinstance(it, dict) and it.get('entity_id')
+                            ))
+                        comment_res = gc.validate_comment_packet_result(normalized_body, packet)
                         summary = comment_res['summary']
                         aliases = comment_res['discovered_aliases']
                         authors = comment_res['discovered_authors']
@@ -1346,7 +1594,7 @@ def synthesize(project: Path, research_goal: str, output_path: Path, *,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--project', required=True, type=Path)
+    parser.add_argument('--project', type=Path)
     sub = parser.add_subparsers(dest='command', required=True)
 
     d = sub.add_parser('doctor')
@@ -1380,6 +1628,10 @@ def main() -> int:
                    help='Cap pages collected per comment thread (roots/replies) task in this run')
     r.add_argument('--allow-unsettled-page1', action='store_true',
                    help='Allow page-1 default-sort search card extraction when background masonry layout is unsettled.')
+    r.add_argument('--cooldown-every', type=int, default=12,
+                   help='Insert a polite cooldown after every N collected units (0 disables).')
+    r.add_argument('--cooldown-seconds', type=float, default=18.0,
+                   help='Base cooldown duration in seconds when --cooldown-every triggers.')
     r.add_argument('--auto-attach-sources', action=argparse.BooleanOptionalAction, default=True,
                    help='Automatically attach already-captured observed URLs to pending tasks missing one.')
     r.add_argument('--auto-recheck', action=argparse.BooleanOptionalAction, default=True,
@@ -1393,8 +1645,20 @@ def main() -> int:
     ex.add_argument('--output', required=True, type=Path)
     ex.add_argument('--limit', type=int, default=8)
     ex.add_argument('--round', dest='round_id')
+    ex.add_argument('--task-list', type=Path, help='Optional JSON file of explicit task IDs to export')
+    ex.add_argument('--stages', help='Optional comma-separated stage filter (e.g. search,body,roots)')
     ex.add_argument('--include-media', action=argparse.BooleanOptionalAction, default=True)
     ex.add_argument('--overwrite', action='store_true', help='Overwrite existing output JSON file if present.')
+
+    mp = sub.add_parser('mine-unnamed-pool')
+    mp.add_argument('--config', required=True, type=Path)
+    mp.add_argument('--raw-dirs', nargs='+', type=Path,
+                    help='Snapshot directories to scan (defaults to <project>/bridge/raw)')
+    mp.add_argument('--out-pool', required=True, type=Path)
+    mp.add_argument('--out-manifest', type=Path)
+    mp.add_argument('--top-n', type=int, default=15)
+    mp.add_argument('--ip-priority', default='')
+    mp.add_argument('--tiers', default='Tier-S')
 
     rp = sub.add_parser('repair-observed-urls')
     rp.add_argument('--task-list', type=Path, help='Optional JSON file restricting task IDs to repair')
@@ -1403,6 +1667,14 @@ def main() -> int:
     cm.add_argument('--file', required=True, type=Path)
     cm.add_argument('--round', dest='round_id')
     cm.add_argument('--auto-enqueue', action=argparse.BooleanOptionalAction, default=True)
+
+    rv = sub.add_parser('render-review-batch')
+    rv.add_argument('--input', required=True, type=Path)
+    rv.add_argument('--output', type=Path)
+    rv.add_argument('--overwrite', action='store_true', help='Overwrite existing output Markdown file if present.')
+
+    ck = sub.add_parser('check-manifest')
+    ck.add_argument('--manifest', required=True, type=Path)
 
     sy = sub.add_parser('synthesize')
     sy.add_argument('--research-goal', required=True)
@@ -1413,6 +1685,8 @@ def main() -> int:
     sy.add_argument('--api-base')
 
     args = parser.parse_args()
+    if args.command != 'render-review-batch' and not args.project:
+        parser.error(f'--project is required for {args.command}')
     if args.command == 'doctor':
         result = doctor(args.project, args.binding)
     elif args.command == 'status':
@@ -1424,12 +1698,35 @@ def main() -> int:
             explicit_ids = parse_task_ids(args.task_list)
         result = auto_attach_observed_sources(args.project, task_ids=explicit_ids)
     elif args.command == 'export-review-batch':
+        export_ids = None
+        if args.task_list:
+            from xhs_batch import parse_task_ids
+            export_ids = set(parse_task_ids(args.task_list))
+        export_stages = {s.strip() for s in args.stages.split(',') if s.strip()} if args.stages else None
         result = export_review_batch(args.project, args.output, limit=args.limit,
                                      round_id=args.round_id, include_media=args.include_media,
-                                     overwrite=args.overwrite)
+                                     overwrite=args.overwrite, task_ids=export_ids, stages=export_stages)
+    elif args.command == 'mine-unnamed-pool':
+        import xhs_unnamed_pool as unnamed_pool
+        raw_dirs = args.raw_dirs or [Path(args.project).resolve() / 'bridge' / 'raw']
+        ip_prio = [x.strip() for x in args.ip_priority.split(',') if x.strip()] if args.ip_priority else None
+        tiers = tuple(x.strip() for x in args.tiers.split(',') if x.strip()) or ('Tier-S',)
+        result = unnamed_pool.mine_unnamed_pool(
+            config_path=args.config,
+            raw_dirs=raw_dirs,
+            out_pool=args.out_pool,
+            out_manifest=args.out_manifest,
+            top_n=args.top_n,
+            ip_priority=ip_prio,
+            tiers_for_manifest=tiers,
+        )
     elif args.command == 'commit-review-batch':
         result = commit_review_batch(args.project, args.file, auto_enqueue=args.auto_enqueue,
                                      round_id=args.round_id)
+    elif args.command == 'render-review-batch':
+        result = render_review_batch(args.input, args.output, overwrite=args.overwrite)
+    elif args.command == 'check-manifest':
+        result = check_manifest(args.project, args.manifest)
     elif args.command == 'synthesize':
         cli = None if args.offline_markdown else gc.GeminiClient(
             gc.GeminiConfig.from_env(deep_model=args.deep_model, api_base=args.api_base))
@@ -1461,6 +1758,7 @@ def main() -> int:
             search_round_robin=args.search_round_robin, max_pages_per_search=args.max_pages_per_search,
             max_pages_per_thread=args.max_pages_per_thread,
             allow_unsettled_page1=args.allow_unsettled_page1,
+            cooldown_every=args.cooldown_every, cooldown_seconds=args.cooldown_seconds,
             auto_attach_sources=args.auto_attach_sources, auto_recheck=args.auto_recheck,
             client=cli,
             emit=lambda ev: print(json.dumps(ev, ensure_ascii=False), flush=True),

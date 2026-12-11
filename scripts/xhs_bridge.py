@@ -880,6 +880,26 @@ def exact_target_observed_urls(data,stage,target,source_sha256=None):
     return observations
 
 
+def observed_url_rank(url,stage,target):
+    """Prefer signed canonical URLs (/explore/<id> with non-empty xsec_source) over /search_result/ or bare links."""
+    parsed=urlparse(url or '')
+    q=parse_qs(parsed.query)
+    has_token=1 if any(str(v).strip() for v in q.get('xsec_token',[])) else 0
+    has_source=1 if any(str(v).strip() for v in q.get('xsec_source',[])) else 0
+    path=parsed.path.rstrip('/')
+    if stage=='author':
+        path_rank=2 if path=='/user/profile/'+(target or '') else 0
+    elif path=='/explore/'+(target or ''):
+        path_rank=2
+    elif re.fullmatch(r'/user/profile/[a-f0-9]{24}/'+re.escape(target or ''),path):
+        path_rank=1
+    elif path=='/search_result/'+(target or ''):
+        path_rank=0
+    else:
+        path_rank=-1
+    return (has_token,path_rank,has_source)
+
+
 def observed_url(project,task):
     p=task['payload'];stage=p['stage'];target=p['target']
     if stage=='search':
@@ -895,10 +915,11 @@ def observed_url(project,task):
             try:candidates.extend(exact_target_observed_urls(json.loads(raw),stage,target,sha))
             except (ValueError,UnicodeError):pass
     if candidates:
-        # Keep observed URLs intact; prefer a captured signed URL over a bare
-        # identifier link. Never synthesize, copy or renew an access token.
-        signed=[c for c in candidates if parse_qs(urlparse(c['normalized_url']).query).get('xsec_token')]
-        return (signed or candidates)[0]['normalized_url']
+        # Keep observed URLs intact; prefer a captured signed canonical URL
+        # (/explore/<id> with non-empty xsec_source) over /search_result/ or bare links.
+        # Never synthesize, copy or renew an access token.
+        best=max(candidates,key=lambda c:observed_url_rank(c['normalized_url'],stage,target))
+        return best['normalized_url']
     raise BridgeError('OBSERVED_SOURCE_URL_REQUIRED')
 
 

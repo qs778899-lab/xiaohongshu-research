@@ -386,11 +386,20 @@ export function inspectDom(opts) {
   let restrictedHint = '';
   for (const el of document.querySelectorAll('.login-container,.login-modal,.captcha-container,[role="dialog"]')) {
     if (!visible(el)) continue;
-    const m = text(el).match(/登录|验证|访问限制|请求太频繁/);
+    const m = text(el).match(/登录|验证|访问限制|请求太频繁|为了您的账号安全|请退出应用重新操作/);
     if (m) { restrictedHint = m[0]; break; }
   }
   if (restrictedHint) return accessStop('restricted_dialog', {dialogHint: restrictedHint});
-  if (!uid) return {error:'IDENTITY_UNCONFIRMED'};
+  if (!uid || !opts.guardOnly) {
+    const bodyRiskText = String(document.body?.innerText || '').trim();
+    const bodyRiskMatch = bodyRiskText.match(/为了您的账号安全[，,\s]*请退出应用重新操作|账号安全异常|访问频次异常|操作频繁请稍后/);
+    if (bodyRiskMatch) return accessStop('security_risk_page', {pageHint: bodyRiskMatch[0].slice(0, 120)});
+    if (!uid) {
+      const looseRisk = bodyRiskText.match(/为了您的账号安全|请退出应用重新操作|安全限制|访问限制|请求太频繁/);
+      if (looseRisk) return accessStop('security_risk_page', {pageHint: looseRisk[0]});
+      return {error:'IDENTITY_UNCONFIRMED'};
+    }
+  }
   if (uid !== opts.uid) return {error:'ACCOUNT_MISMATCH'};
   const targetPath=p=>p.replace(/^\/user\/profile\/[a-f0-9]{24}\/([a-f0-9]{24})\/?$/, '/explore/$1').replace(/^\/search_result\/([a-f0-9]{24})\/?$/, '/explore/$1').replace(/\/$/,'');
   if (opts.expectedPath && targetPath(u.pathname) !== targetPath(opts.expectedPath)) return {error:'TARGET_MISMATCH'};
@@ -1620,14 +1629,16 @@ export async function publicReplyDom(opts) {
       .filter(visible);
     for (const d of dialogs) {
       const t = String(d.innerText || d.textContent || '').trim();
-      if (/登录|扫码|验证|安全限制|访问限制|请求太频繁|操作频繁|人机/.test(t)) return t.slice(0, 240);
+      if (/登录|扫码|验证|安全限制|访问限制|请求太频繁|操作频繁|人机|为了您的账号安全|请退出应用重新操作/.test(t)) return t.slice(0, 240);
     }
     const toasts = [...document.querySelectorAll('.reds-toast,.toast,[class*="toast"],.xhs-toast,.message-tip')]
       .filter(visible);
     for (const el of toasts) {
       const t = String(el.innerText || el.textContent || '').trim();
-      if (/频繁|验证码|安全限制|封禁|禁言|登录|异常/.test(t)) return t.slice(0, 240);
+      if (/频繁|验证码|安全限制|封禁|禁言|登录|异常|为了您的账号安全|请退出应用重新操作/.test(t)) return t.slice(0, 240);
     }
+    const pageWarn = String(document.body?.innerText || '').match(/为了您的账号安全[，,\s]*请退出应用重新操作|账号安全异常/);
+    if (pageWarn) return pageWarn[0];
     return '';
   };
   const readToasts = () => [...document.querySelectorAll('.reds-toast,.toast,[class*="toast"],.xhs-toast,.message-tip')]

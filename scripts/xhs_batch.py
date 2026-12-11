@@ -503,10 +503,15 @@ def work(project, run, units=10, max_seconds=1800, batch_seconds=300, max_batche
 
 
 def parse_task_ids(path):
-    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        value = raw.get("task_ids")
+    else:
+        value = raw
     if not isinstance(value, list) or not all(isinstance(t, str) and t for t in value) or len(set(value)) != len(value):
-        raise legacy.ResearchError("Task list must contain unique observed task ID strings")
-    if not value: raise legacy.ResearchError("Task list must not be empty")
+        raise legacy.ResearchError("Task list must contain unique observed task ID strings (list or {'task_ids': [...]})")
+    if not value:
+        raise legacy.ResearchError("Task list must not be empty")
     return value
 
 

@@ -110,7 +110,7 @@ async function readRenderedBatch(options) {
       if (uid !== options.accountUid) throw new Error('ACCOUNT_MISMATCH');
     }
     if (/website-login\/(?:captcha|error)/.test(location.href) ||
-        /请求太频繁|访问频次异常|安全限制|访问链接异常|登录后查看|登录(?:后)?(?:查看|浏览|阅读)(?:全部|更多)?(?:评论|内容)|登录查看更多|登录即可查看|请登录|Scan with logged-in|Log(?:in| in) to (?:view|read)|Sign in to (?:view|read)/i.test(document.body?.innerText || '')) {
+        /为了您的账号安全[，,\s]*请退出应用重新操作|账号安全异常|请求太频繁|访问频次异常|安全限制|访问链接异常|登录后查看|登录(?:后)?(?:查看|浏览|阅读)(?:全部|更多)?(?:评论|内容)|登录查看更多|登录即可查看|请登录|Scan with logged-in|Log(?:in| in) to (?:view|read)|Sign in to (?:view|read)/i.test(document.body?.innerText || '')) {
       throw new Error('XHS_ACCESS_RESTRICTED');
     }
   };
