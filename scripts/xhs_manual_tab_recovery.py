@@ -1101,6 +1101,24 @@ def _next_recheck_binding_name(project,name):
         num+=1
     return f'{base}-r{num}'
 
+def readonly_recheck_root(root, prior_grant, fingerprint):
+    """Allow one execution-permission continuation before any browser read.
+
+    Account restrictions, unknown command outcomes and partial browser reads do
+    not qualify. The original failure remains immutable.
+    """
+    if not (root/'attempt.json').exists():return root
+    names={p.name for p in root.iterdir()}
+    nr.require(names <= {'attempt.json','failure.json','execution-permission-resume'}
+               and 'failure.json' in names,'MANUAL_RECHECK_ALREADY_ATTEMPTED')
+    attempt=check_pointer(pointer(root/'attempt.json'))
+    failure=check_pointer(pointer(root/'failure.json'))
+    nr.require(attempt.get('prior_grant')==prior_grant
+               and attempt.get('code_fingerprint')==fingerprint
+               and failure.get('error')=='CONNECTOR_PERMISSION_DENIED',
+               'MANUAL_RECHECK_ALREADY_ATTEMPTED')
+    return root/'execution-permission-resume'
+
 def recheck(project,name):
     """One same-page read after a local validator fix; never navigate/retry access."""
     project=Path(project).resolve();b=bridge.load_binding(project,name)
@@ -1122,6 +1140,8 @@ def recheck(project,name):
     last_args=proof_args(last_url)
     if last_args==proof_args(capture['url']):
         target_url=capture['url']
+        # Preserve the verified normal-note source through consecutive rechecks.
+        prior_web_val=previous.get('prior_web_validation')
     elif profile_id(last_url) and last_err_code in {None,'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'}:
         is_author_recheck=True
         target_url=last_url
@@ -1143,7 +1163,8 @@ def recheck(project,name):
             if cand.is_relative_to((project/'bridge').resolve()) and cand.is_file():
                 snap_path=cand
         elif (bool(last_nid) and last_nid not in parent_excl
-              and last_err_code in {None,'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'}):
+              and (last_err_code in {None,'BACKGROUND_LAYOUT_UNSETTLED','CONTENT_LOADING'}
+                   or last_err_code == f'Session "{b["tabs"]["detail"].get("session") or b["session"]}" is bound to a user tab; tab new/select/close requires an owned OpenCLI session.')):
             snap_path=_find_verified_note_snapshot(project,b,last_nid,last_url)
         nr.require(snap_path is not None,'MANUAL_RECHECK_ORIGINAL_NORMAL_PAGE_REQUIRED')
         snap_data,_=nr.read_json(snap_path)
@@ -1157,6 +1178,8 @@ def recheck(project,name):
     root=Path(old_ref['file']).parent/'rechecks'/key;root.mkdir(parents=True,exist_ok=True)
     with nr.locked_stops(b['profile_guard_key'],b['account_uid']) as keys:
         nr.require(nr.current_stops(keys)==old['stops']==attempt['stops'],'MANUAL_STOP_CHANGED')
+        root=readonly_recheck_root(root,old_ref,code_fingerprint())
+        root.mkdir(parents=True,exist_ok=True)
         nr.require(not (root/'attempt.json').exists(),'MANUAL_RECHECK_ALREADY_ATTEMPTED')
         recheck_scope=('same_normal_author_read_only_no_navigation' if is_author_recheck else
                        'same_normal_search_read_only_no_navigation' if is_search_recheck else

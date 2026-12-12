@@ -72,18 +72,18 @@ def immutable(path,value):
 @contextmanager
 def locked_stops(profile,uid):
     """Offline/probe synchronization only; it does not permit normal collection."""
-    with identity.lock_file(identity.legacy.account_root()/'identity-registry.lock'):
-        keys=identity.related_keys(profile,uid)
-        with ExitStack() as stack:
-            acquired=[]
-            try:
+    with ExitStack() as stack:
+        acquired=[]
+        try:
+            with identity.lock_file(identity.legacy.account_root()/'identity-registry.lock',wait_seconds=5.0):
+                keys=identity.related_keys(profile,uid)
                 for key in keys:
                     lock=identity.guard_directory(key)/'collection.lock'
                     require(str(lock) not in identity.legacy._ACCOUNT_LOCKS,'RECOVERY_NOT_REENTRANT')
-                    stack.enter_context(identity.lock_file(lock));identity.legacy._ACCOUNT_LOCKS[str(lock)]=True;acquired.append(str(lock))
-                yield keys
-            finally:
-                for key in acquired:identity.legacy._ACCOUNT_LOCKS.pop(key,None)
+                    stack.enter_context(identity.lock_file(lock,wait_seconds=5.0));identity.legacy._ACCOUNT_LOCKS[str(lock)]=True;acquired.append(str(lock))
+            yield keys
+        finally:
+            for key in acquired:identity.legacy._ACCOUNT_LOCKS.pop(key,None)
 
 
 def is_recoverable_bridge_stop(value):
@@ -93,8 +93,8 @@ def is_recoverable_bridge_stop(value):
     if not isinstance(reason,str) or not reason.strip():return False
     if reason==STOP_REASON:return True
     lower=reason.lower()
-    return (lower.startswith('access_stop:')
-            and any(tok in lower for tok in ('rendered webpage','verification','login','access restriction'))
+    return ((lower.startswith('access_stop:') or lower.startswith('rendered '))
+            and any(tok in lower for tok in ('rendered webpage','verification','login','access restriction','captcha'))
             and not any(tok in lower for tok in ('http ','461','api/sns','cookie')))
 
 
@@ -463,6 +463,9 @@ def web_exceptions(project,name,keys):
     p=native.open_lookup_project(Path(project))
     try:
         b=bridge.load_binding(project,name)
+        if b.get('auto_bootstrap_revalidation'):
+            from xhs_auto_tab_bootstrap import web_exceptions as auto_bootstrap_exceptions
+            return auto_bootstrap_exceptions(project,b,keys)
         if b.get('manual_tab_revalidation'):
             from xhs_manual_tab_recovery import web_exceptions as manual_tab_exceptions
             return manual_tab_exceptions(project,b,keys)

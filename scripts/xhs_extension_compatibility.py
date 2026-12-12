@@ -24,10 +24,10 @@ def effective_extension_version(binding):
     authority={k:binding.get(k) for k in KEYS}
     if authority!=p['authority_projection']:
         raise RuntimeError('EXTENSION_COMPATIBILITY_BINDING_CHANGED')
-    if version!='1.0.26' or p['to_version']!='1.0.27':
+    if (version,p.get('to_version')) not in {('1.0.26','1.0.27'),('1.0.27','1.0.28')}:
         raise RuntimeError('EXTENSION_COMPATIBILITY_SCOPE_CHANGED')
     for source in p['source_files']:
         f=Path(source['file'])
         if f.is_symlink() or hashlib.sha256(f.read_bytes()).hexdigest()!=source['sha256']:
             raise RuntimeError('EXTENSION_COMPATIBILITY_SOURCE_CHANGED')
-    return '1.0.27'
+    return p['to_version']

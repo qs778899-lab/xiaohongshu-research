@@ -218,5 +218,15 @@ scripts/xhs_search_ab.py
 scripts/xhs_source404_recovery.py
 scripts/xhs_continue_background.py
 scripts/test_continue_background.py
+scripts/xhs_pipeline_visibility.py
+scripts/test_pipeline_visibility.py
+scripts/test_window_mode.py
+scripts/test_window_mode.mjs
 scripts/xhs_unnamed_pool.py
 scripts/test_automation_v28.py
+scripts/xhs_auto_tab_bootstrap.py
+scripts/test_auto_tab_bootstrap.py
+scripts/xhs_tab_diagnostics.py
+scripts/xhs_tab_diagnostics.mjs
+scripts/test_tab_diagnostics.py
+scripts/test_tab_diagnostics.mjs

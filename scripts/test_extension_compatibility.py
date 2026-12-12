@@ -94,6 +94,12 @@ class Compatibility(unittest.TestCase):
         self.package.unlink()
         with self.assertRaises(OSError):compatibility.effective_extension_version(self.binding)
 
+    def test_1027_to_1028_upgrade_requires_exact_hash_pins(self):
+        self.binding['extension_version']='1.0.27'
+        self.policy['authority_projection']={k:self.binding.get(k) for k in compatibility.KEYS}
+        self.policy['to_version']='1.0.28';self.pin_policy()
+        self.assertEqual(compatibility.effective_extension_version(self.binding),'1.0.28')
+
     def test_no_other_source_or_target_extension_version_is_allowed(self):
         for source,target in (('1.0.25','1.0.27'),('1.0.27','1.0.27'),('1.0.26','1.0.28')):
             with self.subTest(source=source,target=target):

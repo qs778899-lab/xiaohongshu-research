@@ -3,7 +3,7 @@
 from __future__ import annotations
 from xhs_extension_compatibility import effective_extension_version
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -137,6 +137,21 @@ def safe_url(url):
     return url
 
 
+def authorized_window_mode(binding, role):
+    """Window foreground routing requires the existing per-binding opt-in."""
+    roles = binding.get('foreground_window_roles', [])
+    if not isinstance(roles, list) or any(r not in {'search', 'detail'} for r in roles):
+        raise BridgeError('WINDOW_MODE_ROLES_INVALID')
+    if role not in roles:
+        return 'background'
+    authorization = binding.get('app_foreground_authorization')
+    if (binding.get('transport_surface') == 'browser'
+            or binding.get('tabs', {}).get(role, {}).get('owned') is not True
+            or not isinstance(authorization, str) or not authorization.strip()):
+        raise BridgeError('OWNED_FOREGROUND_AUTHORIZATION_REQUIRED')
+    return 'foreground'
+
+
 class Driver:
     def __init__(self, runtime):
         self.runtime = dict(runtime)
@@ -186,6 +201,7 @@ class Driver:
 
     def call(self, action, binding=None, role=None, **fields):
         cfg = {'action': action, 'packageRoot': self.runtime['package_root'], **fields}
+        cfg.pop('windowMode', None); cfg.pop('ownedWindowMode', None)
         if binding:
             cfg.update(contextId=binding['context_id'], session=binding['session'], uid=binding['account_uid'])
             if binding.get('transport_surface') == 'browser':
@@ -196,6 +212,8 @@ class Driver:
                 if not slot.get('session'):raise BridgeError('ROLE_SESSION_REQUIRED')
                 cfg['session']=slot['session']
                 if slot.get('page'):cfg['tab']=slot['page']
+                if authorized_window_mode(binding, role) == 'foreground':
+                    cfg.update(windowMode='foreground', ownedWindowMode=True)
         env = dict(os.environ)
         # Remove user defaults and alternate transports; never repurpose HOME.
         for key in list(env):
@@ -307,8 +325,22 @@ def lease(project, b):
     from xhs_note_recovery import FORK_KIND,fork_path,fork_projection
     is_fork=bool(b.get('web_parent_authorization') or b.get('binding_kind')==FORK_KIND
                  or fork_path(project,'names',b['binding_name']).exists())
-    note_recovery={'project':str(project),'binding':b['binding_name']} if b.get('note_unavailable_recovery') or is_fork or b.get('manual_tab_revalidation') else None
-    with identity.account_lease(b['profile_guard_key'], b['account_uid'],web_stop_exceptions=exceptions,web_note_recovery=note_recovery) as keys:
+    note_recovery={'project':str(project),'binding':b['binding_name']} if b.get('note_unavailable_recovery') or is_fork or b.get('manual_tab_revalidation') or b.get('auto_bootstrap_revalidation') else None
+    stack = ExitStack()
+    deadline = time.monotonic() + 25.0
+    while True:
+        try:
+            keys = stack.enter_context(identity.account_lease(
+                b['profile_guard_key'], b['account_uid'],
+                web_stop_exceptions=exceptions, web_note_recovery=note_recovery,
+            ))
+            break
+        except legacy.CollectionBusy:
+            stack.close()
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+    try:
         if (project/'bridge'/'PAUSE').exists(): raise BridgeError('USER_PAUSED')
         if is_fork:
             current=load_binding(project,b['binding_name'])
@@ -323,6 +355,8 @@ def lease(project, b):
             pointer=b['fork_home_verification'];home,_=read_json(pointer['file'],pointer['sha256'])
             effective_roles(project,b,home)
         yield keys
+    finally:
+        stack.close()
 
 
 def save_failure(project, name, b, exc, keys=None):
@@ -536,7 +570,7 @@ def _finish_binding_fork(p,b,record,sha,keys,driver=None,resuming=False):
         if owned_driver and driver is not None:driver.close()
 
 
-SUPPORTED_EXTENSION_VERSIONS = {'1.0.26', '1.0.27'}
+SUPPORTED_EXTENSION_VERSIONS = {'1.0.26', '1.0.27', '1.0.28'}
 
 
 def bind(project, name, runtime, context_id, profile_label, account_uid, profile_guard_key, authorization, web_authorization=None, extension_version='1.0.26'):
@@ -757,10 +791,34 @@ def restore_owned_home(project,name,b,driver,role):
     key=hashlib.sha256(target.encode()).hexdigest();attempts=b.setdefault('home_restore_attempts',{})
     if key in attempts:raise BridgeError('HOME_RESTORE_ALREADY_ATTEMPTED')
     attempts[key]={'at':legacy.now(),'before':meta,'target':target}
+    slot['navigation_intent']={'url':target,'at':legacy.now(),'home_restore':key}
     save_binding(project,name,b)
-    driver.call('navigate',b,role,url=target);time.sleep(1)
-    verified=verify_tab(driver,b,role);save_binding(project,name,b)
-    return verified
+    driver.call('navigate',b,role,url=target)
+    for attempt in range(3):
+        time.sleep(1.5 if attempt else 1.0)
+        try:
+            verified=verify_tab(driver,b,role);save_binding(project,name,b)
+            return verified
+        except BridgeError as exc:
+            if exc.code!='CONTENT_LOADING' or attempt==2:raise
+
+
+def _clear_settled_home_restore_intent(project,name,driver,b,role):
+    """Clear stale failed-navigation intent only when live owned tab proves it already returned to last_url."""
+    slot=b.get('tabs',{}).get(role,{})
+    last_url=slot.get('last_url') or ''
+    key=hashlib.sha256(last_url.encode()).hexdigest() if last_url else ''
+    if not (slot.get('owned') and slot.get('navigation_intent') and key in b.get('home_restore_attempts',{})):
+        return False
+    meta=driver.call('metadata',b,role);safe_url(meta.get('url',''))
+    ident=driver.call('identity',b,role)
+    if (meta.get('page')!=slot.get('page')
+            or target_path(urlparse(meta.get('url','')).path)!=target_path(urlparse(last_url).path)
+            or ident.get('uid')!=b['account_uid'] or ident.get('error')
+            or any(ident.get(k) for k in ('loginWall','securityBlock'))):
+        return False
+    slot.pop('navigation_intent',None);save_binding(project,name,b)
+    return True
 
 
 def recover(project,name,release=False):
@@ -774,12 +832,18 @@ def recover(project,name,release=False):
                     if len(match)!=1: raise BridgeError('SPECIFIED_PROFILE_OFFLINE')
                     if match[0].get('extensionVersion')!=effective_extension_version(b): raise BridgeError('EXTENSION_CHANGED_RECHECK_REQUIRED')
                     if not release:
-                        for role in ('search','detail'):recover_owned_role(project,name,b,driver,role)
+                        for role in ('search','detail'):
+                            try:recover_owned_role(project,name,b,driver,role)
+                            except BridgeError as exc:
+                                if exc.code!='CONTENT_LOADING' or not _clear_settled_home_restore_intent(project,name,driver,b,role):raise
+                                recover_owned_role(project,name,b,driver,role)
                     for role in b['tabs']:
                         try:verify_tab(driver,b,role)
                         except BridgeError as exc:
-                            if exc.code!='UNEXPECTED_TARGET_CHANGE' or release:raise
-                            restore_owned_home(project,name,b,driver,role)
+                            if exc.code=='CONTENT_LOADING' and not release and _clear_settled_home_restore_intent(project,name,driver,b,role):
+                                verify_tab(driver,b,role)
+                            elif exc.code!='UNEXPECTED_TARGET_CHANGE' or release:raise
+                            else:restore_owned_home(project,name,b,driver,role)
                         if release and b['tabs'][role].get('owned'):
                             driver.call('close',b,role)
                             b['tabs'][role]['released']=True
@@ -2428,8 +2492,12 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                 try:
                     if task['payload']['stage'] in {'images','video'}:
                         from xhs_bridge_media import collect_inventory
-                        r=collect_inventory(db,name,task,driver)
-                        b=load_binding(project,name)
+                        try:
+                            r=collect_inventory(db,name,task,driver)
+                        finally:
+                            # Media helpers persist their own verified navigation,
+                            # including when a local media gap interrupts capture.
+                            b=load_binding(project,name)
                     else:
                         with lease(project,b) as keys:
                             try:

@@ -197,10 +197,16 @@ class RecoveryTests(unittest.TestCase):
         self.run_attest();self.bridge_allowed();self.assert_stops_unchanged()
         with self.assertRaises(xp.legacy.StopRun):
             with identity.account_lease(PROFILE,UID):pass
+        for ok_reason in [
+            'Rendered Xiaohongshu safety verification: slider captcha at D15 query',
+            'ACCESS_STOP: manual verification captcha prompted',
+        ]:
+            self.assertTrue(nr.is_recoverable_bridge_stop({'reason':ok_reason,'channel':'bridge','credential_free':True}),ok_reason)
         for bad in [
             {'reason':'HTTP access/login/verification/rate restriction: 461','channel':'bridge','credential_free':True},
             {'reason':'ACCESS_STOP: api/sns 461 limit','channel':'bridge','credential_free':True},
             {'reason':'ACCESS_STOP: unrelated custom hold','channel':'bridge','credential_free':True},
+            {'reason':'Rendered custom unrelated hold','channel':'bridge','credential_free':True},
             {'reason':rendered_reason,'channel':'api','credential_free':True},
             {'reason':rendered_reason,'channel':'bridge','credential_free':False},
         ]:
