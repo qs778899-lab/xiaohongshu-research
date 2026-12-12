@@ -51,7 +51,7 @@ def plain_home_proof(project, binding, name, diagnostic, authorization, stops):
     return plain,ref
 
 
-def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorization=None):
+def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorization=None,fork_plain=False):
     import xhs_bridge as bridge
     import xhs_note_recovery as nr
     import xhs_project as xp
@@ -94,17 +94,35 @@ def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorizati
                 stops=nr.current_stops(keys)
                 home=HOME
                 proof=None
-                if plain_diagnostic is not None:
+                if fork_plain:
+                    from xhs_manual_home_return import HOME as plain
+                    require(plain_diagnostic is None and isinstance(authorization,str) and authorization.strip(),
+                            'HOME_RETURN_AUTHORIZATION_REQUIRED')
+                    require(b.get('binding_kind')==nr.MANUAL_FORK_KIND and slot.get('owned') is True
+                            and b.get('background_text_collection') is True and b.get('foreground_window_roles')==[]
+                            and bridge.authorized_window_mode(b,'detail')=='background'
+                            and note(failed) not in b.get('manual_excluded_note_ids',[]),
+                            'HOME_RETURN_VERIFIED_BACKGROUND_FORK_REQUIRED')
+                    intent=slot['navigation_intent'];error=b['last_error']
+                    require(error['code']=='UNEXPECTED_TARGET_CHANGE' and set(intent)=={'url','at'}
+                            and nr.stamp(slot['verified_at'])<=nr.stamp(intent['at'])<=nr.stamp(error['at']),
+                            'HOME_RETURN_NAVIGATION_ORDER_REQUIRED')
+                    # Revalidate the current role (including any replacement) and its parent.
+                    nr.fork_authority(p,b,keys)
+                    home=plain
+                    proof=b['fork_home_verification']
+                elif plain_diagnostic is not None:
                     require(manual and b['tabs'].get('search')==slot and b.get('background_text_collection')
                             and not b.get('foreground_window_roles'),'HOME_RETURN_BACKGROUND_MANUAL_REQUIRED')
                     home,proof=plain_home_proof(project,b,name,plain_diagnostic,authorization,stops)
                 source=None
-                if manual:
+                if manual or fork_plain:
                     from xhs_manual_tab_recovery import check_pointer, require_capture, proof_args
+                if manual:
                     grant=check_pointer(b['manual_tab_revalidation'])
                     cap_ref=check_pointer(grant['probe'])['capture']
                     if check_pointer(cap_ref).get('url')==target:source=cap_ref
-                else:
+                elif not fork_plain:
                     pointer=b.get('current_page_revalidation',{})
                     grant,_=nr.read_json(pointer.get('file'),pointer.get('sha256'))
                     require(grant.get('kind')=='same-target-rendered-page-presence_v1','SOURCE404_EXISTING_PAGE_PRESENCE_GRANT_REQUIRED')
@@ -170,7 +188,7 @@ def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorizati
                     else:
                         lease_state=call('lease_status')
                         require(lease_state.get('expectedPage')==slot['page'] and lease_state.get('matching')==1
-                                and lease_state.get('leaseTabCount')==1 and lease_state.get('tabs')==[{'page':slot['page'],'url':HOME}],
+                                and lease_state.get('leaseTabCount')==1 and lease_state.get('tabs')==[{'page':slot['page'],'url':home}],
                                 'SOURCE404_OWN_SINGLE_PAGE_REQUIRED')
                     # Isolate only this exact failed source; save all old payloads first.
                     for item in affected:
@@ -189,6 +207,7 @@ def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorizati
                             ==bridge.target_path(urlparse(target).path),'SOURCE404_RESTORE_TARGET_CHANGED')
                     if manual:
                         verify_manual_native(verified['url'],'native_after')
+                    if manual or fork_plain:
                         args=proof_args(target)
                         capture=call('capture',**args)
                         require_capture(capture,b,args)
@@ -202,7 +221,7 @@ def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorizati
                     bridge.save_binding(project,name,b)
                     result={'at':xp.legacy.now(),'verified':verified,'held_tasks':[t['id'] for t in affected],
                         'original_source_cause':'unknown','stop_bytes_unchanged':True,'navigation_calls':1}
-                    if manual:
+                    if manual or fork_plain:
                         result.update(capture=observations['capture'],body_read=False,comments_read=False,
                                       media_read=False,no_tasks_completed=True)
                     nr.immutable(directory/'success.json',result);return result
@@ -222,9 +241,10 @@ def main():
     parser.add_argument('--binding',required=True);parser.add_argument('--task',required=True)
     parser.add_argument('--plain-diagnostic',type=Path)
     parser.add_argument('--authorization')
+    parser.add_argument('--fork-plain',action='store_true')
     a=parser.parse_args();sys.path.insert(0,str(a.skill/'scripts'))
     import xhs_project as xp
-    try:print(xp.dumps({'ok':True,'data':restore(a.project,a.binding,a.task,plain_diagnostic=a.plain_diagnostic,authorization=a.authorization)}))
+    try:print(xp.dumps({'ok':True,'data':restore(a.project,a.binding,a.task,plain_diagnostic=a.plain_diagnostic,authorization=a.authorization,fork_plain=a.fork_plain)}))
     except xp.legacy.ResearchError as exc:
         print(xp.dumps({'ok':False,'code':getattr(exc,'code','STOP_ACTIVE'),'reason':str(exc)}));raise SystemExit(1)
 

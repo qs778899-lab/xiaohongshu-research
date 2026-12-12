@@ -277,4 +277,69 @@ class ManualTests(unittest.TestCase):
             (self.p.path/'native-sources'/hashlib.sha256(raw).hexdigest()).write_bytes(raw)
         self.restore();self.assertEqual(self.driver.calls.count('navigate'),1);self.unchanged()
 
+
+class BackgroundHomeTests(unittest.TestCase):
+    def setUp(self):
+        from test_manual_binding_fork import Tests as Fork
+        self.case=Fork(methodName='runTest')
+        self.case.setUp();self.addCleanup(self.case.doCleanups)
+        self.case.fork()
+        f=self.case.f;self.project=f.p.path
+        self.binding=bridge.load_binding(self.project,'independent')
+        self.binding.update(state='blocked',background_text_collection=True,foreground_window_roles=[])
+        target='https://www.xiaohongshu.com/explore/'+'e'*24
+        self.binding['tabs']['detail'].update(last_url=target,verified_at=xp.legacy.now(),
+            navigation_intent={'url':BAD_URL,'at':xp.legacy.now()})
+        self.binding['last_error']={'code':'UNEXPECTED_TARGET_CHANGE','at':xp.legacy.now()}
+        raw=json.dumps(dict(url=target,uid=self.binding['account_uid'],stage='body',body='Example')).encode()
+        folder=self.project/'bridge/raw';folder.mkdir(exist_ok=True)
+        self.source=folder/(hashlib.sha256(raw).hexdigest()+'.json');self.source.write_bytes(raw)
+        self.driver=ManualDriver();self.driver.url='https://www.xiaohongshu.com/explore'
+        self.save()
+    def save(self):
+        bridge.save_binding(self.project,'independent',self.binding)
+    def restore(self,authority='Authorized background return'):
+        return helper.restore(self.project,'independent',self.case.f.task,self.driver,
+                              fork_plain=True,authorization=authority)
+    def test_background_child_only(self):
+        result=self.restore()
+        self.assertEqual(result['navigation_calls'],1)
+        self.assertFalse(result['body_read'])
+        self.assertEqual(set(result['held_tasks']),set(self.case.f.tasks))
+        self.assertEqual(bridge.binding_path(self.project,self.case.f.name).read_bytes(),self.case.before)
+        self.assertEqual(self.driver.calls.count('capture'),1)
+        self.assertNotIn('locate_registered_url',self.driver.calls)
+        self.case.f.unchanged();self.case.allowed()
+    def test_authority_and_source_required(self):
+        with self.assertRaisesRegex(bridge.BridgeError,'AUTHORIZATION_REQUIRED'):self.restore(' ')
+        self.source.unlink()
+        with self.assertRaisesRegex(bridge.BridgeError,'SOURCE_REQUIRED'):self.restore()
+        self.assertEqual(self.driver.calls,[])
+    def test_wrong_window_mode_or_intent_order(self):
+        self.binding['foreground_window_roles']=['detail'];self.save()
+        with self.assertRaisesRegex(bridge.BridgeError,'BACKGROUND_FORK_REQUIRED'):self.restore()
+        self.binding['foreground_window_roles']=[]
+        self.binding['last_error']['at']='2020-01-01T00:00:00+00:00';self.save()
+        with self.assertRaisesRegex(bridge.BridgeError,'NAVIGATION_ORDER'):self.restore()
+        self.assertEqual(self.driver.calls,[])
+    def test_wrong_home_query(self):
+        self.driver.url=helper.HOME
+        with self.assertRaisesRegex(bridge.BridgeError,'EXACT_HOME_REQUIRED'):self.restore()
+        self.assertNotIn('navigate',self.driver.calls)
+    def test_one_page_only(self):
+        self.driver.fail='multiple'
+        with self.assertRaisesRegex(bridge.BridgeError,'SINGLE_PAGE_REQUIRED'):self.restore()
+        self.assertNotIn('navigate',self.driver.calls)
+    def test_unknown_outcome_no_replay(self):
+        self.driver.fail='unknown'
+        with self.assertRaises(bridge.BridgeError):self.restore()
+        with self.assertRaises(bridge.BridgeError):self.restore()
+        self.assertEqual(self.driver.calls.count('navigate'),1)
+    def test_login_wall_blocks_return(self):
+        self.driver.fail='access'
+        with self.assertRaises(xp.legacy.StopRun):self.restore()
+        self.assertNotIn('navigate',self.driver.calls)
+        self.assertEqual(bridge.load_binding(self.project,'independent')['last_error']['code'],'ACCESS_STOP')
+
+
 if __name__=='__main__':unittest.main()
