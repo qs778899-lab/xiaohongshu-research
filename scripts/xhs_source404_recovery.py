@@ -1,4 +1,4 @@
-"""One bound-page source=404 redirect recovery under an existing web lease.
+"""One return from a verified home redirect under an existing web lease.
 
 No new authorization, account proof, session, reload or core-code changes.
 """
@@ -17,7 +17,41 @@ KIND='owned-source404-last-url-restore_v1'
 HOLD='OBSERVED_SOURCE_REDIRECTED_TO_HOME_404'
 
 
-def restore(project,name,task_id,driver=None):
+def plain_home_proof(project, binding, name, diagnostic, authorization, stops):
+    """Bind an exact plain-home observation to one failed manual navigation."""
+    import xhs_note_recovery as nr
+    import xhs_project as xp
+    from xhs_manual_home_return import HOME as plain
+    from xhs_manual_tab_recovery import pointer
+    require=nr.require
+    require(isinstance(authorization,str) and authorization.strip(),'HOME_RETURN_AUTHORIZATION_REQUIRED')
+    project=Path(project).resolve()
+    path=Path(diagnostic)
+    require(not path.is_symlink() and path.resolve().parent==project/'bridge/profile-tab-diagnostics',
+            'HOME_RETURN_DIAGNOSTIC_REQUIRED')
+    ref=pointer(path)
+    data,_=nr.read_json(path,ref['sha256'])
+    slot=binding['tabs']['detail']
+    intent=slot['navigation_intent']
+    error=binding['last_error']
+    require(data.get('kind')=='profile_xhs_tab_diagnostic_v1' and data.get('project')==str(project)
+            and data.get('binding_name')==name and data.get('parent_hash')==xp.digest(binding)
+            and path.name==xp.digest(data)+'.json' and data.get('stops')==stops
+            and data.get('collection_permitted') is False and data.get('stop_unchanged') is True,
+            'HOME_RETURN_DIAGNOSTIC_CHANGED')
+    require(error.get('code')=='UNEXPECTED_TARGET_CHANGE' and set(intent)=={'url','at'}
+            and nr.stamp(slot['verified_at'])<=nr.stamp(intent['at'])<=nr.stamp(error['at'])<=nr.stamp(data['at']),
+            'HOME_RETURN_NAVIGATION_ORDER_REQUIRED')
+    uid=slot['chrome_tab_id']
+    matches=[t for t in data['metadata']['tabs'] if t.get('tabId')==uid]
+    require(len(matches)==1 and matches[0].get('active') is True
+            and matches[0].get('windowId')==slot['window_id'] and matches[0].get('url')==plain
+            and matches[0].get('pageKind')=='public_page_metadata_only',
+            'HOME_RETURN_EXACT_TAB_REQUIRED')
+    return plain,ref
+
+
+def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorization=None):
     import xhs_bridge as bridge
     import xhs_note_recovery as nr
     import xhs_project as xp
@@ -58,6 +92,12 @@ def restore(project,name,task_id,driver=None):
             # The same original grant is checked in full, before any browser call.
             with bridge.lease(project,b) as keys:
                 stops=nr.current_stops(keys)
+                home=HOME
+                proof=None
+                if plain_diagnostic is not None:
+                    require(manual and b['tabs'].get('search')==slot and b.get('background_text_collection')
+                            and not b.get('foreground_window_roles'),'HOME_RETURN_BACKGROUND_MANUAL_REQUIRED')
+                    home,proof=plain_home_proof(project,b,name,plain_diagnostic,authorization,stops)
                 source=None
                 if manual:
                     from xhs_manual_tab_recovery import check_pointer, require_capture, proof_args
@@ -97,6 +137,9 @@ def restore(project,name,task_id,driver=None):
                 journal={'kind':KIND,'at':xp.legacy.now(),'binding':original,'failed_task':task_id,
                     'failed_url':failed,'target':target,'target_source':source,'affected_tasks':affected,
                     'stops':stops,'reason':'Original observed link led to source=404 home; cause unknown, not evidence of deletion.'}
+                if proof:
+                    journal.update(diagnostic=proof,authorization=authorization,
+                        reason='Exact plain home after opening an observed note. Cause unknown.')
                 # Consume the fixed opportunity before any external observation.
                 nr.immutable(directory/'attempt.json',journal)
                 observations={};stage='driver_initialization'
@@ -117,13 +160,13 @@ def restore(project,name,task_id,driver=None):
                                 'SOURCE404_MANUAL_TAB_CHANGED')
                     meta=call('metadata')
                     bridge.safe_url(meta.get('url'))
-                    require(meta.get('page')==slot['page'] and meta.get('url')==HOME,'SOURCE404_EXACT_HOME_REQUIRED')
+                    require(meta.get('page')==slot['page'] and meta.get('url')==home,'SOURCE404_EXACT_HOME_REQUIRED')
                     ident=call('identity')
-                    require(ident.get('page')==slot['page'] and ident.get('url')==HOME
+                    require(ident.get('page')==slot['page'] and ident.get('url')==home
                             and ident.get('uid')==b['account_uid'] and not ident.get('error')
                             and not any(ident.get(k) for k in ('loginWall','securityBlock','notFound')),
                             'SOURCE404_SAME_ACCOUNT_REQUIRED')
-                    if manual:verify_manual_native(HOME,'native_before')
+                    if manual:verify_manual_native(home,'native_before')
                     else:
                         lease_state=call('lease_status')
                         require(lease_state.get('expectedPage')==slot['page'] and lease_state.get('matching')==1
@@ -131,7 +174,7 @@ def restore(project,name,task_id,driver=None):
                                 'SOURCE404_OWN_SINGLE_PAGE_REQUIRED')
                     # Isolate only this exact failed source; save all old payloads first.
                     for item in affected:
-                        bridge.hold_task(p,item['id'],HOLD)
+                        bridge.hold_task(p,item['id'],'OBSERVED_SOURCE_REDIRECTED_TO_PLAIN_HOME' if proof else HOLD)
                         held=p.task(item['id']);fault=held['payload']['bridge']['fault']
                         fault.update(source_url=failed,source404_recovery=key,cause='unknown',not_evidence_of_deletion=True,
                                      prior_fault=item['payload'].get('bridge',{}).get('fault'))
@@ -177,9 +220,11 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--skill',type=Path,required=True);parser.add_argument('--project',type=Path,required=True)
     parser.add_argument('--binding',required=True);parser.add_argument('--task',required=True)
+    parser.add_argument('--plain-diagnostic',type=Path)
+    parser.add_argument('--authorization')
     a=parser.parse_args();sys.path.insert(0,str(a.skill/'scripts'))
     import xhs_project as xp
-    try:print(xp.dumps({'ok':True,'data':restore(a.project,a.binding,a.task)}))
+    try:print(xp.dumps({'ok':True,'data':restore(a.project,a.binding,a.task,plain_diagnostic=a.plain_diagnostic,authorization=a.authorization)}))
     except xp.legacy.ResearchError as exc:
         print(xp.dumps({'ok':False,'code':getattr(exc,'code','STOP_ACTIVE'),'reason':str(exc)}));raise SystemExit(1)
 

@@ -145,6 +145,69 @@ class ManualTests(unittest.TestCase):
     def restore(self):return helper.restore(self.p.path,self.name,self.task,self.driver)
     def unchanged(self):
         for key,raw in self.stops.items():self.assertEqual((identity.guard_directory(key)/'STOP.json').read_bytes(),raw)
+    def plain_case(self, url='https://www.xiaohongshu.com/explore'):
+        import xhs_tab_diagnostics as diagnostics
+        b=bridge.load_binding(self.p.path,self.name)
+        b['background_text_collection']=True
+        b['tabs']['detail']['navigation_intent']['at']=xp.legacy.now()
+        b['last_error']['at']=xp.legacy.now()
+        bridge.save_binding(self.p.path,self.name,b)
+        slot=b['tabs']['detail']
+        def reader(parent):
+            return {'tabs':[{'tabId':slot['chrome_tab_id'],'windowId':slot['window_id'],
+                'url':url,'active':True,'pageKind':'public_page_metadata_only'}]}
+        info=diagnostics.diagnose(self.p.path,self.name,'Synthetic diagnosis',reader)
+        self.driver.url=url
+        return Path(info['evidence']['file'])
+
+    def plain_restore(self, path, auth='Return once'):
+        return helper.restore(self.p.path,self.name,self.task,self.driver,
+                              plain_diagnostic=path,authorization=auth)
+
+    def test_plain_home_requires_observation_and_authority(self):
+        proof=self.plain_case()
+        with self.assertRaisesRegex(bridge.BridgeError,'AUTHORIZATION_REQUIRED'):
+            self.plain_restore(proof,'')
+        self.assertEqual(self.driver.calls,[])
+        result=self.plain_restore(proof)
+        self.assertEqual(self.driver.calls.count('navigate'),1)
+        self.assertTrue(result['stop_bytes_unchanged'])
+        self.assertFalse(result['body_read'])
+        self.assertEqual(bridge.load_binding(self.p.path,self.name)['state'],'ready')
+        for tid in self.tasks:
+            self.assertEqual(self.p.task(tid)['payload']['bridge']['fault']['code'],
+                             'OBSERVED_SOURCE_REDIRECTED_TO_PLAIN_HOME')
+        self.unchanged()
+
+    def test_plain_home_ignored_by_default(self):
+        self.plain_case()
+        with self.assertRaisesRegex(bridge.BridgeError,'EXACT_HOME'):
+            self.restore()
+        self.assertNotIn('navigate',self.driver.calls)
+
+    def test_plain_home_rejects_changed_binding(self):
+        proof=self.plain_case()
+        b=bridge.load_binding(self.p.path,self.name)
+        b['last_error']['at']=xp.legacy.now()
+        bridge.save_binding(self.p.path,self.name,b)
+        with self.assertRaisesRegex(bridge.BridgeError,'DIAGNOSTIC_CHANGED'):
+            self.plain_restore(proof)
+        self.assertEqual(self.driver.calls,[])
+
+    def test_plain_home_rejects_other_routes_before_navigation(self):
+        proof=self.plain_case('https://www.xiaohongshu.com/explore?source=other')
+        with self.assertRaisesRegex(bridge.BridgeError,'EXACT_TAB'):
+            self.plain_restore(proof)
+        self.assertEqual(self.driver.calls,[])
+
+    def test_plain_home_rechecks_live_page_and_consumes_same_attempt(self):
+        proof=self.plain_case()
+        self.driver.url=helper.HOME
+        with self.assertRaisesRegex(bridge.BridgeError,'EXACT_HOME'):
+            self.plain_restore(proof)
+        self.assertNotIn('navigate',self.driver.calls)
+        self.unchanged()
+
     def test_manual_same_tab_navigates_once_captures_body_without_marking_read(self):
         result=self.restore();b=bridge.load_binding(self.p.path,self.name)
         self.assertEqual(self.driver.calls,['metadata','identity','locate_registered_url','navigate','metadata','identity','locate_registered_url','capture'])

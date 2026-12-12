@@ -1,6 +1,12 @@
-# 精确source=404首页的单次页级恢复
+# 打开笔记后返回首页的单次恢复
 
-仅处理原详情标签停在 `https://www.xiaohongshu.com/explore?source=404`，绑定因 `SCOPE_CHANGED` 或 `UNEXPECTED_TARGET_CHANGE` 阻塞的情况。必须已有仍有效的 `same-target-rendered-page-presence_v1` 或已核验用户标签的 `manual_restored_current_public_web_v1` 网页凭据，完整原授权、账号锁、STOP及源码校验继续通过。这是原网页范围内的导航恢复，不签发新账号授权，也不调用新的访问恢复probe。用户已授权本任务持续恢复时，Codex 自主执行下述核验与重开，不反复要求用户手动返回页面。只有标签确实丢失、账号改变或需要登录验证等无法自主处理的障碍，才请求具体的人类操作。
+## 导航后落在无参数首页
+
+已授权自主返回的后台用户单标签，在打开已观察的笔记后出现 `UNEXPECTED_TARGET_CHANGE`，可先运行 `xhs_tab_diagnostics.py`。只有原标签仍选中且地址精确为 `https://www.xiaohongshu.com/explore` 时，才向下方命令增加 `--plain-diagnostic 原诊断文件 --authorization 已有自主返回授权原话`。必须有本次笔记导航意图，诊断晚于该错误，原绑定、窗口、账号与全部停止记录不变。失败来源单独保留待核。与带参数的恢复共用一次机会，不能交替重试。未提交导航就回首页的情形仍按[原标签恢复流程](manual-tab-recovery.md)处理。不得将登录、验证、其他地址或未知结果当成普通首页。
+
+## 带有 source=404 的首页
+
+默认仅处理原详情标签停在 `https://www.xiaohongshu.com/explore?source=404`，绑定因 `SCOPE_CHANGED` 或 `UNEXPECTED_TARGET_CHANGE` 阻塞的情况。必须已有仍有效的 `same-target-rendered-page-presence_v1` 或已核验用户标签的 `manual_restored_current_public_web_v1` 网页凭据，完整原授权、账号锁、STOP及源码校验继续通过。这是原网页范围内的导航恢复，不签发新账号授权，也不调用新的访问恢复probe。用户已授权本任务持续恢复时，Codex 自主执行下述核验与重开，不反复要求用户手动返回页面。只有标签确实丢失、账号改变或需要登录验证等无法自主处理的障碍，才请求具体的人类操作。
 
 ```bash
 python "$XHS_SKILL/scripts/xhs_source404_recovery.py" \
