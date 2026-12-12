@@ -181,6 +181,50 @@ class GuardReasonTests(unittest.TestCase):
         saved.assert_called_once()
         self.assertTrue(self.p.task(self.tid)['payload']['bridge']['fault']['hold'])
 
+    def test_restored_author_layout_holds_only_the_author_task(self):
+        target='b'*24
+        url='https://www.xiaohongshu.com/user/profile/'+target
+        source=self.root/'author.json'
+        source.write_text(json.dumps({'url':url}))
+        manifest=self.root/'listing.json'
+        manifest.write_text(json.dumps({'units':[{'stage':'author','target':target,
+            'sources':[str(source)],'next':'Review the next public listing'}]}))
+        tid=native.import_manifest(self.p,manifest)['task_ids'][0]
+        slot={'page':'shared','owned':False,'last_url':url,'chrome_tab_id':2,'window_id':4}
+        self.binding.update(background_text_collection=True,manual_single_tab=True,
+            manual_tab_revalidation={'file':'synthetic'},tabs={'search':slot,'detail':slot})
+        calls=[]
+        def check(action,binding,role):
+            calls.append((action,role))
+            return {'page':'shared','windowId':4,'uid':binding['account_uid'],'url':url}
+        self.driver.call=check
+        result,_,_=self.run_work(lambda *a:nullcontext([]),bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED'),[tid])
+        self.assertEqual(calls,[('metadata','detail'),('identity','detail')])
+        self.assertEqual(self.binding['state'],'ready')
+        self.assertEqual(self.binding['last_local_gap']['task'],tid)
+        self.assertTrue(self.p.task(tid)['payload']['bridge']['fault']['hold'])
+        self.assertEqual(self.p.task(tid)['status'],'pending')
+        self.assertEqual(result['processed_units'],1)
+
+    def test_author_layout_cannot_adopt_a_different_profile(self):
+        url='https://www.xiaohongshu.com/user/profile/'+'c'*24
+        self.binding.update(background_text_collection=True,
+            tabs={'detail':{'page':'owned','owned':True,'last_url':url}})
+        self.driver.call=lambda *a:{'page':'owned','uid':self.binding['account_uid'],'url':url}
+        task={'id':'synthetic','payload':{'stage':'author','target':'b'*24}}
+        with patch.object(bridge,'save_binding'),self.assertRaisesRegex(bridge.BridgeError,'TARGET_MISMATCH'):
+            bridge.record_collection_failure(self.p.path,'test',self.binding,self.driver,task,
+                bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED'),[])
+        self.assertEqual(self.binding['state'],'blocked')
+
+    def test_borrowed_tab_without_revalidation_remains_blocked(self):
+        self.owned_search()
+        self.binding['tabs']['search'].update(owned=False,chrome_tab_id=2,window_id=4)
+        self.binding['manual_single_tab']=True
+        self.run_work(lambda *a:nullcontext([]),bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED'))
+        self.assertEqual(self.binding['state'],'blocked')
+        self.assertNotIn('last_local_gap',self.binding)
+
     def test_layout_followup_cannot_hide_a_new_access_stop(self):
         self.owned_search()
         def check(*args):raise bridge.BridgeError('ACCESS_STOP')

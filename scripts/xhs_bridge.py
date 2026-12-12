@@ -1678,16 +1678,23 @@ LOCAL_FAULTS={'CONTENT_LOADING','CONTENT_LOADING_AFTER_SINGLE_RELOAD','SCROLL_CO
 
 def record_collection_failure(project, name, binding, driver, task, exc, keys):
     """Keep a background layout fault local only after a fresh, leased identity check."""
-    payload=task['payload']
-    slot=binding.get('tabs',{}).get('search',{})
+    payload=task['payload'];stage=payload.get('stage')
+    role='search' if stage=='search' else 'detail'
+    slot=binding.get('tabs',{}).get(role,{})
+    restored=(binding.get('manual_single_tab') is True and binding.get('manual_tab_revalidation')
+              and slot.get('owned') is False and type(slot.get('chrome_tab_id')) is int
+              and type(slot.get('window_id')) is int and not binding.get('foreground_window_roles'))
     if (isinstance(exc,BridgeError) and exc.code=='BACKGROUND_LAYOUT_UNSETTLED'
-            and payload.get('stage')=='search' and binding.get('state')=='ready'
-            and background_text_allowed(binding,'search') and slot.get('owned') is True
-            and 'search' not in binding.get('foreground_window_roles',[])
+            and stage in {'search','author'} and binding.get('state')=='ready'
+            and background_text_allowed(binding,stage) and (slot.get('owned') is True or restored)
+            and role not in binding.get('foreground_window_roles',[])
             and slot.get('last_url') and not slot.get('navigation_intent')):
         try:
-            observed=urlparse(verify_tab(driver,binding,'search')['url'])
-            if (observed.path.rstrip('/')!='/search_result'
+            observed=urlparse(verify_tab(driver,binding,role)['url'])
+            if stage=='author':
+                if observed.path.rstrip('/')!='/user/profile/'+payload['target']:
+                    raise BridgeError('TARGET_MISMATCH')
+            elif (observed.path.rstrip('/')!='/search_result'
                     or parse_qs(observed.query,keep_blank_values=True).get('keyword')!=[payload['target']]):
                 raise BridgeError('QUERY_MISMATCH')
         except Exception as check:
