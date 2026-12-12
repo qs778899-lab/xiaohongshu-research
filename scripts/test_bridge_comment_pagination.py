@@ -495,6 +495,55 @@ class HiddenRootReplyDependency(unittest.TestCase):
 
     def tearDown(self):self.base.tearDown()
 
+    def test_bounded_hidden_polls_do_not_spend_duplicate_budget(self):
+        data=copy.deepcopy(self.pending)
+        cv=data['deepCoverage']
+        cv.update(scrollRounds=1,replyClicks=0)
+        cv['checkpoint']['reason']='root_render_pending'
+        scroll=cv['rootScrollProgress']
+        scroll['attempts']=4
+        scroll['pendingIntent']['attempt']=4
+        scroll['lastObservation']['attempt']=4
+        def capture():
+            b.store_capture(self.p,self.p.task(self.root),data)
+            return self.p.task(self.root)['payload']['bridge']
+        # A new signature starts a real scroll with a clean duplicate counter.
+        data['results'][0]['text']='Synthetic updated comment'
+        self.assertEqual(capture()['stalled_count'],0)
+        cv['scrollRounds']=0
+        cv['checkpoint']['reason']='root_hidden_render_pending'
+        for count in (1,2):
+            scroll['pendingIntent']['hiddenObservations']=count
+            scroll['lastObservation']['hiddenObservations']=count
+            progress=capture()
+            self.assertEqual(progress['stalled_count'],0)
+            self.assertFalse(progress['awaiting_review'])
+            self.assertFalse(progress['collection_end'])
+        # A repeated counter is not another scheduled observation.
+        self.assertEqual(capture()['stalled_count'],1)
+        self.assertEqual(capture()['stalled_count'],2)
+        self.assertTrue(capture()['awaiting_review'])
+
+    def test_wait_must_match_the_original_scroll_and_document(self):
+        coverage=copy.deepcopy(self.pending['deepCoverage'])
+        coverage.update(scrollRounds=0,replyClicks=0)
+        scroll=coverage['rootScrollProgress']
+        scroll['pendingIntent'].update(attempt=2,hiddenObservations=1)
+        scroll['lastObservation'].update(hiddenObservations=1,attempt=2)
+        scroll['attempts']=2
+        previous={'rootScrollProgress':copy.deepcopy(scroll)}
+        old=previous['rootScrollProgress']['pendingIntent']
+        old.pop('hiddenObservations')
+        self.assertTrue(b.next_hidden_observation(previous,coverage,fixture.NOTE))
+        for key,value in [('attempt',1),('submittedAt',1999),('documentTimeOrigin',999),
+                          ('hiddenObservations',True),('state','unconfirmed')]:
+            with self.subTest(key=key),patch.dict(old,{key:value}):
+                self.assertFalse(b.next_hidden_observation(previous,coverage,fixture.NOTE))
+        for key,value in [('scrollRounds',1),('replyClicks',1),('explicitEnd',True)]:
+            with self.subTest(key=key),patch.dict(coverage,{key:value}):
+                self.assertFalse(b.next_hidden_observation(previous,coverage,fixture.NOTE))
+        self.assertFalse(b.next_hidden_observation(previous,coverage,'4'*24))
+
     def invoke(self,values,state='visible_controls_pending'):
         values=iter(values);markers=[]
         def collect(db,binding,driver,task,*,discovered_reply_probe=None,**kw):

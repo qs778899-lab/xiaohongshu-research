@@ -1023,6 +1023,58 @@ def root_pagination_ended(progress):
     return comments.get('rootPaginationState')=='complete' if comments else bool(progress.get('collection_end'))
 
 
+def valid_hidden_root_wait(coverage,note):
+    observed=coverage.get('documentObservation',{});scroll=coverage.get('rootScrollProgress',{})
+    pending=scroll.get('pendingIntent');checkpoint=coverage.get('checkpoint',{})
+    if (coverage.get('rootPaginationState')!='pending' or coverage.get('explicitEnd') is not False
+            or checkpoint.get('reason')!='root_hidden_render_pending'
+            or observed.get('visibilityState')!='hidden' or not isinstance(pending,dict)
+            or scroll.get('noteId')!=note or scroll.get('state')!='waiting_for_render'
+            or scroll.get('lastObservation',{}).get('state')!='hidden_document_render_pending'
+            or pending.get('state')!='scroll_submitted'):return False
+    origin=observed.get('timeOrigin');at=observed.get('observedAt');submitted=pending.get('submittedAt')
+    wait=pending.get('minimumWaitMs');checkpoint_at=checkpoint.get('at')
+    if (any(type(v) not in {int,float} or not math.isfinite(v)
+            for v in (origin,at,submitted,wait,checkpoint_at)) or origin<=0 or submitted<origin or wait<0
+            or at<submitted+wait or origin!=scroll.get('documentTimeOrigin')
+            or origin!=pending.get('documentTimeOrigin')):return False
+    if checkpoint_at!=at:
+        # The checkpoint and final document observation are sampled separately.
+        # A later capture is valid only inside this same measured observation;
+        # do not accept an older checkpoint carried over from a prior call.
+        started=observed.get('startedAt');scroll_at=scroll.get('lastObservation',{}).get('observedAt')
+        if (any(type(v) not in {int,float} or not math.isfinite(v)
+                for v in (started,scroll_at))
+                or not origin<=started<=checkpoint_at<=at or scroll_at!=checkpoint_at):return False
+    return True
+
+
+def next_hidden_observation(previous, coverage, note):
+    """A bounded poll of the same scroll is not another pagination attempt."""
+    scroll=coverage.get('rootScrollProgress') or {}
+    prior=previous.get('rootScrollProgress') or {}
+    if not isinstance(scroll,dict) or not isinstance(prior,dict):return False
+    current=scroll.get('pendingIntent') or {}
+    old=prior.get('pendingIntent') or {}
+    observation=scroll.get('lastObservation')
+    if not all(isinstance(v,dict) for v in (old,current,observation)):return False
+    count=current.get('hiddenObservations')
+    if (type(count) is not int or count not in (1,2)
+            or type(old.get('hiddenObservations',0)) is not int
+            or old.get('hiddenObservations',0)!=count-1
+            or coverage.get('scrollRounds')!=0 or coverage.get('replyClicks')!=0
+            or prior.get('noteId')!=note or prior.get('state')!='waiting_for_render'
+            or prior.get('documentTimeOrigin')!=scroll.get('documentTimeOrigin')
+            or observation.get('hiddenObservations')!=count
+            or any(item.get('attempts')!=current.get('attempt') for item in (prior,scroll))
+            or observation.get('attempt')!=current.get('attempt')
+            or old.get('state')!='scroll_submitted'
+            or type(current.get('attempt')) is not int or current['attempt']<=0
+            or any(old.get(k)!=current.get(k) for k in ('attempt','submittedAt','documentTimeOrigin'))):
+        return False
+    return valid_hidden_root_wait(coverage,note)
+
+
 def store_capture(project,task,data,*,count_stall=True):
     """Append immutable acquisition; no automatic semantic review or task completion."""
     p=task['payload'];progress=p.get('bridge',{})
@@ -1061,6 +1113,9 @@ def store_capture(project,task,data,*,count_stall=True):
         # Restoring an old position is not another failed pagination attempt.
         # New IDs or an actual end still count as evidence of progress.
         genuine_progress=bool(new_ids) or data.get('explicitEnd') is True
+    if (no_progress and count_stall and p['stage'] in {'roots','replies'}
+            and next_hidden_observation(progress.get('comments',{}),data.get('deepCoverage',{}),p['target'])):
+        count_stall=False
     if no_progress and count_stall:progress['stalled_count']=progress.get('stalled_count',0)+1
     elif genuine_progress:
         progress['stalled_count']=0
@@ -1617,6 +1672,29 @@ LOCAL_FAULTS={'CONTENT_LOADING','CONTENT_LOADING_AFTER_SINGLE_RELOAD','SCROLL_CO
     'MEDIA_CONTAINER_UNAVAILABLE','MEDIA_INDEX_UNCONFIRMED','MEDIA_CONTROL_UNAVAILABLE','MEDIA_EMPTY_OR_UNLOADED','MEDIA_ACTIVATION_UNCONFIRMED','MEDIA_IDENTITY_UNCONFIRMED','MEDIA_WARMUP_UNCONFIRMED','MEDIA_POSITION_CHANGED','MEDIA_SELECTION_UNCONFIRMED','VIDEO_REQUIRES_REVIEW'}
 
 
+def record_collection_failure(project, name, binding, driver, task, exc, keys):
+    """Keep a background layout fault local only after a fresh, leased identity check."""
+    payload=task['payload']
+    slot=binding.get('tabs',{}).get('search',{})
+    if (isinstance(exc,BridgeError) and exc.code=='BACKGROUND_LAYOUT_UNSETTLED'
+            and payload.get('stage')=='search' and binding.get('state')=='ready'
+            and background_text_allowed(binding,'search') and slot.get('owned') is True
+            and 'search' not in binding.get('foreground_window_roles',[])
+            and slot.get('last_url') and not slot.get('navigation_intent')):
+        try:
+            observed=urlparse(verify_tab(driver,binding,'search')['url'])
+            if (observed.path.rstrip('/')!='/search_result'
+                    or parse_qs(observed.query,keep_blank_values=True).get('keyword')!=[payload['target']]):
+                raise BridgeError('QUERY_MISMATCH')
+        except Exception as check:
+            save_failure(project,name,binding,check,keys)
+            raise
+        binding['last_local_gap']={'task':task['id'],'code':exc.code,'at':legacy.now()}
+        save_binding(project,name,binding)
+        return
+    save_failure(project,name,binding,exc,keys)
+
+
 def hold_task(project,task_id,code):
     t=project.task(task_id);p=t['payload'];b=p.setdefault('bridge',{})
     b['fault']={'code':code,'hold':True,'at':legacy.now(),'recovery':{'exhausted':True}}
@@ -1686,28 +1764,7 @@ def hidden_root_render_dependency(project,task_id,payload):
     source=state.get('last_snapshot','');h=Path(source).stem
     if source!=str(project.path/'bridge'/'raw'/(h+'.json')) or h not in state.get('hashes',[]):return None
     raw=comment_scope_source(project,h,note);coverage=raw.get('deepCoverage',{})
-    observed=coverage.get('documentObservation',{});scroll=coverage.get('rootScrollProgress',{})
-    pending=scroll.get('pendingIntent');checkpoint=coverage.get('checkpoint',{})
-    if (coverage.get('rootPaginationState')!='pending' or coverage.get('explicitEnd') is not False
-            or checkpoint.get('reason')!='root_hidden_render_pending'
-            or observed.get('visibilityState')!='hidden' or not isinstance(pending,dict)
-            or scroll.get('noteId')!=note or scroll.get('state')!='waiting_for_render'
-            or scroll.get('lastObservation',{}).get('state')!='hidden_document_render_pending'
-            or pending.get('state')!='scroll_submitted'):return None
-    origin=observed.get('timeOrigin');at=observed.get('observedAt');submitted=pending.get('submittedAt')
-    wait=pending.get('minimumWaitMs');checkpoint_at=checkpoint.get('at')
-    if (any(type(v) not in {int,float} or not math.isfinite(v)
-            for v in (origin,at,submitted,wait,checkpoint_at)) or origin<=0 or submitted<origin or wait<0
-            or at<submitted+wait or origin!=scroll.get('documentTimeOrigin')
-            or origin!=pending.get('documentTimeOrigin')):return None
-    if checkpoint_at!=at:
-        # The checkpoint and final document observation are sampled separately.
-        # A later capture is valid only inside this same measured observation;
-        # do not accept an older checkpoint carried over from a prior call.
-        started=observed.get('startedAt');scroll_at=scroll.get('lastObservation',{}).get('observedAt')
-        if (any(type(v) not in {int,float} or not math.isfinite(v)
-                for v in (started,scroll_at))
-                or not origin<=started<=checkpoint_at<=at or scroll_at!=checkpoint_at):return None
+    if not valid_hidden_root_wait(coverage,note):return None
     # Timestamps and repeated snapshot hashes are not new authority. The
     # existing scope ID remains stable while the known parent set is unchanged.
     return {'task_id':task_id,'fault':{},'blocked_dependency':'root_hidden_render_pending'}
@@ -2436,7 +2493,9 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                                     r=collect_background_visibility_probe(db,b,driver,task,'Explicit background text mode; verify the saved visibility hold once')
                                 elif task['payload'].get('bridge',{}).get('fault',{}).get('code')=='PAGINATION_STALLED':r=repair_pagination(db,b,driver,task)
                                 else:r=collect_one(db,b,driver,task,**({"fast_mode":True} if fast_mode else {}))
-                            except Exception as exc:save_failure(project,name,b,exc,keys);raise
+                            except Exception as exc:
+                                record_collection_failure(project,name,b,driver,task,exc,keys)
+                                raise
                             b['state']='ready';b['last_success']={'task':task['id'],'at':legacy.now()};save_binding(project,name,b)
                 except QueueCheckpoint as exc:
                     result.update(event='paused' if exc.reason=='requested' else 'checkpoint',reason=exc.reason);break

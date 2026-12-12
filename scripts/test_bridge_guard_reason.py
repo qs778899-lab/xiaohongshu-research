@@ -116,6 +116,59 @@ class GuardReasonTests(unittest.TestCase):
         self.assertNotIn('fault', self.p.task(self.tid)['payload'].get('bridge', {}))
         collector.assert_not_called()
 
+    def owned_search(self):
+        url='https://www.xiaohongshu.com/search_result?keyword=Synthetic+person'
+        self.binding.update(background_text_collection=True,
+                            tabs={'search':{'page':'owned','owned':True,'last_url':url}})
+        return url
+
+    def test_final_layout_gap_stays_local_only_after_rechecking_search(self):
+        url=self.owned_search()
+        calls=[]
+        def check(action,binding,role):
+            calls.append((action,role))
+            return {'page':'owned','url':url,'uid':binding['account_uid'],'visible':False}
+        self.driver.call=check
+        result,_,saved=self.run_work(lambda *a:nullcontext([]),bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED'))
+        self.assertEqual(calls,[('metadata','search'),('identity','search')])
+        self.assertEqual(result['processed_units'],1)
+        self.assertEqual(self.binding['state'],'ready')
+        self.assertEqual(self.binding['last_local_gap']['task'],self.tid)
+        self.assertNotIn('last_success',self.binding)
+        saved.assert_called_once()
+        self.assertTrue(self.p.task(self.tid)['payload']['bridge']['fault']['hold'])
+
+    def test_layout_followup_cannot_hide_a_new_access_stop(self):
+        self.owned_search()
+        def check(*args):raise bridge.BridgeError('ACCESS_STOP')
+        self.driver.call=check
+        with patch.object(bridge.identity,'stop_all') as stop:
+            result,_,_=self.run_work(lambda *a:nullcontext(['account']),bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED'))
+            stop.assert_called_once()
+        self.assertEqual(result['reason'],'ACCESS_STOP')
+        self.assertEqual(self.binding['state'],'blocked')
+        self.assertNotIn('fault',self.p.task(self.tid)['payload'].get('bridge',{}))
+
+    def test_layout_recheck_rejects_identity_or_query_changes(self):
+        url=self.owned_search()
+        for uid,actual,code in [('2'*24,url,'ACCOUNT_MISMATCH'),
+                               ('1'*24,url+'&keyword=','QUERY_MISMATCH'),
+                               ('1'*24,url+'2','UNEXPECTED_TARGET_CHANGE')]:
+            with self.subTest(code=code):
+                self.binding['state']='ready'
+                self.driver.call=lambda *a:{'url':actual,'uid':uid,'page':'owned'}
+                result,_,_=self.run_work(lambda *a:nullcontext([]),bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED'))
+                self.assertEqual(result['reason'],code)
+                self.assertEqual(self.binding['state'],'blocked')
+                self.assertNotIn('last_local_gap',self.binding)
+
+    def test_layout_with_pending_navigation_is_not_recovered(self):
+        self.owned_search()
+        self.binding['tabs']['search']['navigation_intent']={'url':'pending'}
+        self.run_work(lambda *a:nullcontext([]),bridge.BridgeError('BACKGROUND_LAYOUT_UNSETTLED'))
+        self.assertEqual(self.binding['state'],'blocked')
+        self.assertEqual(self.binding['tabs']['search']['navigation_intent'],{'url':'pending'})
+
     def test_current_typed_local_error_keeps_its_actual_hold(self):
         result, _, _ = self.run_work(
             lambda *args: nullcontext([]), bridge.BridgeError('SORT_UNCONFIRMED'))

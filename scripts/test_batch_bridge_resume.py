@@ -165,19 +165,29 @@ class CliTests(unittest.TestCase):
             self.calls.append((project,binding,kwargs))
             kwargs['emit']({'event':'unit','task_id':'second','snapshot':'real-saved-id'})
             if terminal_emit:kwargs['emit'](result)
-            return result
+            return dict(result)
         argv=['xhs_batch.py','--project',str(self.root/'project'),command,'--transport','bridge','--binding','chosen',
               '--task-list',str(self.list),'--units','3','--max-seconds','90','--interval','4','--search-pages','7',
               '--review-limit','13','--round','round-one','--home-restore-authorization','Existing authorization',*extra]
         output=io.StringIO()
-        with patch('sys.argv',argv),patch.object(bridge,'work',side_effect=fake),redirect_stdout(output):batch.main()
+        # The CLI records both the preflight outcome and the remaining selection.
+        recovery={'attempted':False,'reason':'no_pending_recovery'}
+        pending={'remaining':2}
+        with patch('sys.argv',argv),patch.object(bridge,'work',side_effect=fake),redirect_stdout(output), \
+                patch('xhs_pipeline_visibility.recover_pending',return_value=recovery) as preflight, \
+                patch('xhs_pipeline_visibility.write_pending_scope',return_value=pending) as snapshot:
+            batch.main()
+        args=(self.root/'project','chosen',['second','first'])
+        preflight.assert_called_once_with(*args)
+        snapshot.assert_called_once_with(args[0],args[2])
+        self.expected=dict(result,local_window_recovery=recovery,pending_scope=pending)
         return [json.loads(line) for line in output.getvalue().splitlines()]
     def test_final_return_checkpoint_and_one_final_line_keep_unit_events_and_order(self):
         result={'event':'handoff','reason':'codex_reading_checkpoint','processed_units':3,
                 'metrics':{'calls':9,'processes':1},'wall_seconds':12.5,'extra_return_field':'保留'}
         lines=self.run_cli(result,['--checkpoint-file',str(self.checkpoint)])
-        self.assertEqual(lines[-1],result);self.assertEqual(len(lines),2)
-        self.assertEqual(json.loads(self.checkpoint.read_text()),result)
+        self.assertEqual(lines[-1],self.expected);self.assertEqual(len(lines),2)
+        self.assertEqual(json.loads(self.checkpoint.read_text()),self.expected)
         project,binding,kw=self.calls[0];self.assertEqual(project,self.root/'project');self.assertEqual(binding,'chosen')
         self.assertEqual(kw['task_ids'],['second','first']);self.assertEqual(kw['units'],3)
         self.assertEqual((kw['max_seconds'],kw['interval'],kw['search_pages'],kw['review_limit'],kw['round_id']),
@@ -185,15 +195,15 @@ class CliTests(unittest.TestCase):
     def test_zero_unit_blocked_result_preserves_reason_metrics(self):
         result={'event':'blocked','reason':'SCOPE_CHANGED','processed_units':0,'metrics':{'calls':1,'processes':1}}
         lines=self.run_cli(result,['--checkpoint-file',str(self.checkpoint)],terminal_emit=False)
-        self.assertEqual(lines[-1],result);self.assertEqual(json.loads(self.checkpoint.read_text()),result)
+        self.assertEqual(lines[-1],self.expected);self.assertEqual(json.loads(self.checkpoint.read_text()),self.expected)
     def test_work_multiplier_and_final_output_without_checkpoint(self):
         result={'event':'checkpoint','reason':'time_budget','processed_units':0}
-        lines=self.run_cli(result,['--max-batches','2'],command='work');self.assertEqual(lines[-1],result)
+        lines=self.run_cli(result,['--max-batches','2'],command='work');self.assertEqual(lines[-1],self.expected)
         self.assertEqual(self.calls[0][2]['units'],6);self.assertFalse(self.checkpoint.exists())
     def test_returned_error_result_is_saved_without_rewriting_fields(self):
         result={'event':'error','reason':'Typed collector failure','processed_units':0,'metrics':{'calls':0},'failure':{'code':'TEST'}}
         lines=self.run_cli(result,['--checkpoint-file',str(self.checkpoint)])
-        self.assertEqual(lines[-1],result);self.assertEqual(json.loads(self.checkpoint.read_text()),result)
+        self.assertEqual(lines[-1],self.expected);self.assertEqual(json.loads(self.checkpoint.read_text()),self.expected)
     def test_existing_checkpoint_evidence_is_never_overwritten_or_run(self):
         self.checkpoint.write_bytes(b'original evidence')
         with self.assertRaises(batch.legacy.ResearchError):self.run_cli({'processed_units':0},['--checkpoint-file',str(self.checkpoint)])

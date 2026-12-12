@@ -78,7 +78,7 @@ class BackgroundTextTests(unittest.TestCase):
                     return {'activated':binding['tabs'][role]['page'],'windowFocusRequested':False}
                 return super().call(action,binding,role,**fields)
         self.binding['tabs']['search']=dict(self.binding['tabs']['detail'])
-        task={'payload':{'stage':'search','target':'Synthetic query'}}
+        task={'payload':{'stage':'search','target':'Synthetic query','sort':'general'}}
         url='https://www.xiaohongshu.com/search_result/?keyword=Synthetic%20query'
         driver=Listing()
         with patch.object(b,'observed_url',return_value=url),patch.object(b,'save_binding'),patch.object(b.time,'sleep'):
