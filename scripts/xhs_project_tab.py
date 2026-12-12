@@ -169,9 +169,13 @@ def validate_preparation_archive(project, b, grant, allow_missing_temporary_rese
     nr.require(Path(project).resolve() == Path(b['project']).resolve(), 'MANUAL_PROJECT_CHANGED')
     nr.require(grant.get('authority') == manual.authority(b), 'MANUAL_AUTHORITY_CHANGED')
     fingerprint = grant.get('code_fingerprint')
-    nr.require(isinstance(fingerprint, dict) and set(fingerprint) == {
-        'xhs_manual_tab_recovery.py', 'xhs_bridge.py',
-        'xhs_bridge_driver.mjs', 'xhs_note_recovery.py'}
+    # Only the two complete archive formats are valid. Current access still
+    # requires exact equality with manual.code_fingerprint() in web_exceptions.
+    original = {'xhs_manual_tab_recovery.py', 'xhs_bridge.py',
+                'xhs_bridge_driver.mjs', 'xhs_note_recovery.py'}
+    with_return = original | {'xhs_comment_return.py', 'xhs_note_link_return.py',
+                              'xhs_note_link_return.mjs'}
+    nr.require(isinstance(fingerprint, dict) and set(fingerprint) in (original, with_return)
         and all(isinstance(value, str) and len(value) == 64
                 and set(value) <= set('0123456789abcdef') for value in fingerprint.values()),
         'PROJECT_TAB_HISTORICAL_FINGERPRINT_INVALID')

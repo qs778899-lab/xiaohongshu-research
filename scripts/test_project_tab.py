@@ -244,6 +244,26 @@ class HistoricalPreparationTests(unittest.TestCase):
   g=copy.deepcopy(self.grant);g['scope']='all_channels';self.replace_grant(g)
   with self.assertRaisesRegex(Exception,'MANUAL_GRANT_SCOPE_CHANGED'):self.check()
 
+ def test_original_four_files_only_prove_history(self):
+  original=copy.deepcopy(self.grant)
+  for name in ('xhs_comment_return.py','xhs_note_link_return.py','xhs_note_link_return.mjs'):
+   del original['code_fingerprint'][name]
+  self.replace_grant(original)
+  self.check()
+  archived=t.bridge.load_binding(self.fixture.p,'historical')
+  with patch.object(m.nr,'current_stops',return_value=self.fixture.stops),self.assertRaisesRegex(Exception,'MANUAL_VALIDATOR_CHANGED'):
+   m.web_exceptions(self.fixture.p,archived,['k'])
+
+ def test_partial_or_unknown_return_fingerprint_is_not_a_complete_format(self):
+  for key in ('xhs_comment_return.py','xhs_note_link_return.py','xhs_note_link_return.mjs','unknown.py'):
+   with self.subTest(key=key):
+    grant=copy.deepcopy(self.grant)
+    hashes=grant['code_fingerprint']
+    if key in hashes:del hashes[key]
+    else:hashes[key]='a'*64
+    self.replace_grant(grant)
+    with self.assertRaisesRegex(Exception,'PROJECT_TAB_HISTORICAL_FINGERPRINT_INVALID'):self.check()
+
  def test_missing_fingerprint_is_not_a_historical_attestation(self):
   g=copy.deepcopy(self.grant);del g['code_fingerprint'];self.replace_grant(g)
   with self.assertRaisesRegex(Exception,'PROJECT_TAB_HISTORICAL_FINGERPRINT_INVALID'):self.check()
