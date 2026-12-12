@@ -44,11 +44,22 @@ def plain_home_proof(project, binding, name, diagnostic, authorization, stops):
             'HOME_RETURN_NAVIGATION_ORDER_REQUIRED')
     uid=slot['chrome_tab_id']
     matches=[t for t in data['metadata']['tabs'] if t.get('tabId')==uid]
-    require(len(matches)==1 and matches[0].get('active') is True
+    require(len(matches)==1 and type(matches[0].get('active')) is bool
             and matches[0].get('windowId')==slot['window_id'] and matches[0].get('url')==plain
             and matches[0].get('pageKind')=='public_page_metadata_only',
             'HOME_RETURN_EXACT_TAB_REQUIRED')
-    return plain,ref
+    homes=home_tabs(data['metadata']['tabs'],plain)
+    return plain,ref,homes
+
+
+def home_tabs(rows,url):
+    # URLs can be shared by unrelated tabs. Freeze native identities, never
+    # select a tab by URL, and reject duplicate or unconfirmed native IDs.
+    from xhs_note_recovery import require
+    pairs=[(t.get('tabId'),t.get('windowId')) for t in rows if t.get('url')==url]
+    require(all(type(i) is int and type(w) is int and min(i,w)>=0 for i,w in pairs)
+            and len({i for i,w in pairs})==len(pairs),'HOME_RETURN_AMBIGUOUS_NATIVE_TAB')
+    return set(pairs)
 
 
 def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorization=None,fork_plain=False):
@@ -114,7 +125,7 @@ def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorizati
                 elif plain_diagnostic is not None:
                     require(manual and b['tabs'].get('search')==slot and b.get('background_text_collection')
                             and not b.get('foreground_window_roles'),'HOME_RETURN_BACKGROUND_MANUAL_REQUIRED')
-                    home,proof=plain_home_proof(project,b,name,plain_diagnostic,authorization,stops)
+                    home,proof,homes=plain_home_proof(project,b,name,plain_diagnostic,authorization,stops)
                 source=None
                 if manual or fork_plain:
                     from xhs_manual_tab_recovery import check_pointer, require_capture, proof_args
@@ -172,6 +183,9 @@ def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorizati
                         return value
                     def verify_manual_native(url,label):
                         found=call('locate_registered_url',label=label,url=url)
+                        if plain_diagnostic is not None:
+                            expected=homes if label=='native_before' else {(slot['chrome_tab_id'],slot['window_id'])}
+                            require(home_tabs(found.get('matches',[]),url)==expected,'HOME_RETURN_AMBIGUOUS_NATIVE_TAB')
                         require(sum(t.get('tabId')==slot['chrome_tab_id'] and
                                     t.get('windowId')==slot['window_id'] and t.get('url')==url
                                     for t in found.get('matches',[]))==1,
@@ -185,7 +199,7 @@ def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorizati
                             and not any(ident.get(k) for k in ('loginWall','securityBlock','notFound')),
                             'SOURCE404_SAME_ACCOUNT_REQUIRED')
                     if manual:verify_manual_native(home,'native_before')
-                    else:
+                    if not manual or plain_diagnostic is not None:
                         lease_state=call('lease_status')
                         require(lease_state.get('expectedPage')==slot['page'] and lease_state.get('matching')==1
                                 and lease_state.get('leaseTabCount')==1 and lease_state.get('tabs')==[{'page':slot['page'],'url':home}],
@@ -207,6 +221,10 @@ def restore(project,name,task_id,driver=None,*,plain_diagnostic=None,authorizati
                             ==bridge.target_path(urlparse(target).path),'SOURCE404_RESTORE_TARGET_CHANGED')
                     if manual:
                         verify_manual_native(verified['url'],'native_after')
+                        if plain_diagnostic is not None and len(homes)>1:
+                            peers=call('locate_registered_url',label='remaining_homes',url=home)
+                            require(home_tabs(peers.get('matches',[]),home)==homes-{(slot['chrome_tab_id'],slot['window_id'])},
+                                    'HOME_RETURN_OTHER_TABS_CHANGED')
                     if manual or fork_plain:
                         args=proof_args(target)
                         capture=call('capture',**args)

@@ -145,7 +145,7 @@ class ManualTests(unittest.TestCase):
     def restore(self):return helper.restore(self.p.path,self.name,self.task,self.driver)
     def unchanged(self):
         for key,raw in self.stops.items():self.assertEqual((identity.guard_directory(key)/'STOP.json').read_bytes(),raw)
-    def plain_case(self, url='https://www.xiaohongshu.com/explore'):
+    def plain_case(self, url='https://www.xiaohongshu.com/explore', active=True, peer=False):
         import xhs_tab_diagnostics as diagnostics
         b=bridge.load_binding(self.p.path,self.name)
         b['background_text_collection']=True
@@ -154,8 +154,9 @@ class ManualTests(unittest.TestCase):
         bridge.save_binding(self.p.path,self.name,b)
         slot=b['tabs']['detail']
         def reader(parent):
-            return {'tabs':[{'tabId':slot['chrome_tab_id'],'windowId':slot['window_id'],
-                'url':url,'active':True,'pageKind':'public_page_metadata_only'}]}
+            row={'tabId':slot['chrome_tab_id'],'windowId':slot['window_id'],
+                 'url':url,'active':active,'pageKind':'public_page_metadata_only'}
+            return {'tabs':[row,dict(row,tabId=row['tabId']+1)] if peer else [row]}
         info=diagnostics.diagnose(self.p.path,self.name,'Synthetic diagnosis',reader)
         self.driver.url=url
         return Path(info['evidence']['file'])
@@ -178,6 +179,51 @@ class ManualTests(unittest.TestCase):
             self.assertEqual(self.p.task(tid)['payload']['bridge']['fault']['code'],
                              'OBSERVED_SOURCE_REDIRECTED_TO_PLAIN_HOME')
         self.unchanged()
+
+    def test_inactive_plain_home_uses_unique_lease_without_selection(self):
+        result=self.plain_restore(self.plain_case(active=False))
+        self.assertTrue(result['stop_bytes_unchanged'])
+        self.assertEqual(self.driver.calls.count('navigate'),1)
+        self.assertLess(self.driver.calls.index('lease_status'),self.driver.calls.index('navigate'))
+        self.assertFalse({'focus','select','activate'}.intersection(self.driver.calls))
+
+    def test_inactive_home_multiple_pages_never_navigates(self):
+        self.driver.fail='multiple'
+        with self.assertRaisesRegex(bridge.BridgeError,'SINGLE_PAGE'):
+            self.plain_restore(self.plain_case(active=False))
+        self.assertNotIn('navigate',self.driver.calls)
+
+    def test_inactive_home_duplicate_native_url_never_navigates(self):
+        original=self.driver.call
+        def duplicate(action,*args,**kwargs):
+            result=original(action,*args,**kwargs)
+            if action=='locate_registered_url':
+                result['matches'].append(dict(result['matches'][0],tabId=result['matches'][0]['tabId']+1))
+            return result
+        self.driver.call=duplicate
+        with self.assertRaisesRegex(bridge.BridgeError,'AMBIGUOUS_NATIVE_TAB'):
+            self.plain_restore(self.plain_case(active=False))
+        self.assertNotIn('navigate',self.driver.calls)
+
+    def test_inactive_home_preserves_observed_peer(self):
+        proof=self.plain_case(active=False,peer=True)
+        original=self.driver.call
+        home=self.driver.url
+        def peer(action,b,role,**kwargs):
+            result=original(action,b,role,**kwargs)
+            if action=='locate_registered_url' and kwargs['url']==home:
+                row=result['matches'][0]
+                result['matches']=[row] if row['url']==home else []
+                result['matches'].append(dict(row,tabId=row['tabId']+1,url=home))
+            return result
+        self.driver.call=peer
+        self.assertTrue(self.plain_restore(proof)['stop_bytes_unchanged'])
+        self.assertEqual(self.driver.calls.count('navigate'),1)
+
+    def test_unknown_tab_state_is_not_inactive(self):
+        with self.assertRaisesRegex(bridge.BridgeError,'EXACT_TAB_REQUIRED'):
+            self.plain_restore(self.plain_case(active=None))
+        self.assertEqual(self.driver.calls,[])
 
     def test_plain_home_ignored_by_default(self):
         self.plain_case()
