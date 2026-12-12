@@ -17,7 +17,8 @@ from xhs_concurrency import browser_turn
 
 def archive(project,value):
     raw=xp.dumps(value).encode('utf-8');digest=hashlib.sha256(raw).hexdigest()
-    directory=project/'bridge'/'profile-headers'
+    bucket='search-links' if value.get('kind')=='rendered_search_candidates_v1' else 'profile-headers'
+    directory=project/'bridge'/bucket
     for part in (project/'bridge',directory):
         if part.is_symlink():raise bridge.BridgeError('PROFILE_ARTIFACT_PATH_CHANGED')
     directory.mkdir(parents=True,exist_ok=True);path=directory/(digest+'.json')

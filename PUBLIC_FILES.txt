@@ -152,6 +152,7 @@ scripts/test_round_media_scope.py
 scripts/test_round_report_snapshot.py
 scripts/test_scope_updates.py
 scripts/test_search_adapter.py
+scripts/test_search_links.py
 scripts/test_source404_recovery.py
 scripts/test_transport_autonomy.py
 scripts/test_v26.py
@@ -210,6 +211,7 @@ scripts/xhs_research_desk.py
 scripts/xhs_rounds.py
 scripts/xhs_search.py
 scripts/xhs_search_ab.py
+scripts/xhs_search_links.py
 scripts/xhs_source404_recovery.py
 scripts/xhs_continue_background.py
 scripts/test_continue_background.py

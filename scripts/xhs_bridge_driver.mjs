@@ -385,6 +385,67 @@ export function buildProfileNoteLinksExpression(cfg) {
     return links.error?links:{...links,uid:c.uid};})()`;
 }
 
+// A visible card may supply a candidate even if the grid has not settled.
+// Deliberately no sort, geometry, cursor, scroll, detail body or end signal.
+function renderedSearchLinks(opts) {
+  const url = new URL(location.href);
+  if (url.searchParams.getAll('keyword').length !== 1 ||
+      url.searchParams.get('keyword') !== opts.query) return {error:'QUERY_MISMATCH'};
+  const shown = e => {
+    if (!e?.isConnected || !e.getClientRects().length) return false;
+    for (let p=e;p;p=p.parentElement) {
+      const s=getComputedStyle(p);
+      if (s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||
+          s.contentVisibility==='hidden'||Number(s.opacity || 1)===0) return false;
+    }
+    return true;
+  };
+  const busy = () => ({error:'SEARCH_LINKS_NOT_READY'});
+  if ([...document.querySelectorAll('.login-container,.login-modal,.captcha-container,[role="dialog"]')].some(shown))
+    return {error:'ACCESS_STOP'};
+  if ([...document.querySelectorAll('.note-detail-mask,.note-detail-container,.loading-container,.loading')].some(shown))
+    return busy();
+  for (const e of document.querySelectorAll('input[placeholder*="搜索"],input.search-input,#search-input')) {
+    if (shown(e) && e.value?.trim() && e.value.trim()!==opts.query) return busy();
+  }
+  const root=selectResults()?.scope;
+  if (!shown(root) || !(window.innerWidth>0 && window.innerHeight>0)) return busy();
+  const items=new Map();
+  for (const card of [...root.querySelectorAll('section.note-item,.note-item')].slice(0,100)) {
+    if (!shown(card)) continue;
+    const rect=card.getBoundingClientRect();
+    if (!(rect.height>0 && rect.width>0)) continue;
+    const found=new Map();
+    for (const link of card.querySelectorAll('a[href]')) {
+      if (!shown(link)) continue;
+      let u;
+      try {u=new URL(link.href);} catch {continue;}
+      const id=u.pathname.match(/^\/(?:explore|search_result|user\/profile\/[a-f0-9]{24})\/([a-f0-9]{24})\/?$/)?.[1];
+      if (!id || u.origin!==url.origin || u.username || u.password ||
+          u.searchParams.has('error_code') || u.hash || u.searchParams.getAll('xsec_token').length!==1 ||
+          !u.searchParams.get('xsec_token').trim()) continue;
+      if (!found.has(id)) found.set(id,link.href);
+    }
+    if (found.size!==1) continue;
+    const [[id,href]]=found;
+    if (!items.has(id)) items.set(id,{note_id:id,url:href,text:Array.from(card.innerText?.trim() || '').slice(0,500).join('')});
+    if (items.size===50) break;
+  }
+  if (!items.size) return busy();
+  return {kind:'rendered_search_links_v1',url:location.href,uid:opts.uid,query:opts.query,
+    readOnly:true,ordered:false,complete:false,items:[...items.values()]};
+}
+
+export function buildSearchLinksExpression(cfg) {
+  if (cfg.stage!=='search' || cfg.backgroundText!==true || !/^[a-f0-9]{24}$/.test(cfg.uid || ''))
+    throw new Error('QUERY_TARGET_REQUIRED');
+  requireScrollDiagnosticTarget(cfg);
+  const opts={uid:cfg.uid,query:cfg.query,guardOnly:true,expectedPath:cfg.expectedPath};
+  return `(()=>{const opts=${JSON.stringify(opts)};const check=(${domSource(inspectDom)})(opts);
+    if(check.error)return check;return (${domSource(renderedSearchLinks)})(opts);})()`;
+}
+
+
 export function inspectDom(opts) {
   const u = new URL(location.href);
   if (u.origin==='https://www.xiaohongshu.com' &&
@@ -1193,7 +1254,7 @@ async function main(cfg) {
       throw new Error('USER_TAB_CHANGED');
     return {page:result.page,url:after.url,chromeTabId:after.id,windowId:after.windowId,owned:false};
   }
-  if (!['profiles','doctor','create','lease_status','probe_registered_target','locate_registered_url','registered_window_state','reading_state','metadata','identity','profile_header','profile_links','capture','verified_capture','advance','navigate','reload','activate','close','deep','screenshot','media_state','media_select','scroll_diagnose','comment_diagnose','comment_media_state','comment_media_focus','comment_media_open','comment_media_viewer_state','comment_media_display_state','comment_media_enlarge','comment_media_restore'].includes(cfg.action)) throw new Error('ACTION_NOT_ALLOWED');
+  if (!['profiles','doctor','create','lease_status','probe_registered_target','locate_registered_url','registered_window_state','reading_state','metadata','identity','profile_header','profile_links','search_links','capture','verified_capture','advance','navigate','reload','activate','close','deep','screenshot','media_state','media_select','scroll_diagnose','comment_diagnose','comment_media_state','comment_media_focus','comment_media_open','comment_media_viewer_state','comment_media_display_state','comment_media_enlarge','comment_media_restore'].includes(cfg.action)) throw new Error('ACTION_NOT_ALLOWED');
   const pkg=path.resolve(cfg.packageRoot);
   const meta=JSON.parse(fs.readFileSync(path.join(pkg,'package.json'),'utf8'));
   if (meta.name!=='@jackwener/opencli' || meta.version!=='2.0.2') throw new Error('CAPABILITY_MISMATCH');
@@ -1308,6 +1369,7 @@ async function main(cfg) {
     if (cfg.action==='identity') return {...check,page:actualPage,windowId:target.windowId ?? null};
     if (cfg.action==='reading_state') return {...await evaluateOnce(readingStateExpression(cfg)),page:actualPage};
     if (cfg.action==='profile_header') return await evaluateOnce(buildProfileHeaderExpression(cfg));
+    if (cfg.action==='search_links') return await evaluateOnce(buildSearchLinksExpression(cfg));
     if (cfg.action==='profile_links') return await evaluateOnce(buildProfileNoteLinksExpression(cfg));
     if (cfg.action==='registered_window_state') {
       const {sendCommand}=await load('browser/daemon-client.js');
