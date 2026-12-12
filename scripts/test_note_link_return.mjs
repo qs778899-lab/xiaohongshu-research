@@ -32,3 +32,31 @@ for(const body of ['安全限制 当前访问链接已失效 300017','当前访�
  assert.equal(inspectError({errorUrl:expired,uid:cfg.uid}).noteErrorObserved===true,body==='安全限制 当前访问链接已失效 300017');
 }
 console.log('Exact expired-link and verification rejection scenarios passed');
+
+const home='https://www.xiaohongshu.com/explore';
+const notice='https://www.xiaohongshu.com/website-login/error?'+new URLSearchParams({
+  redirectPath:home,error_code:'300031',error_msg:'当前笔记暂时无法浏览',verifyMsg:'',
+  uuid:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',rejectUrl:'edith.xiaohongshu.com/api/sns/web/v2/comment/page'});
+const input={...cfg,commentHome:true,errorUrl:notice,targetUrl:home,surface:'adapter'};
+const plain='当前笔记暂时无法浏览\n请打开小红书App扫码查看\n小红书如何扫码\n问题反馈\n返回首页';
+for(const fault of [null,'captcha','restricted','dialog','other','unknown','redirect','duplicate','changed','dom','surface']) {
+ const calls=[];
+ const opts={...input};
+ if(fault==='redirect')opts.targetUrl=target;
+ if(fault==='duplicate')opts.errorUrl+='&error_code=300031';
+ if(fault==='surface')opts.surface='other';
+ if(fault==='other')opts.errorUrl=notice.replace('comment','unknown');
+ globalThis.location={href:fault==='dom'?error:opts.errorUrl};
+ globalThis.document={readyState:'complete',body:{innerText:plain+({captcha:'请完成验证',restricted:'操作频繁',unknown:'未知消息'}[fault]||'')},
+    querySelectorAll:s=>fault==='dialog'&&s.includes('iframe')?[{getClientRects:()=>[{}]}]:[]};
+ let count=0;
+ const native=async()=>({id:1,windowId:2,url:fault==='changed'&&count++?home:opts.errorUrl});
+ const send=async(action,args)=>{
+    calls.push(action);assert.equal(args.windowMode,'background');assert.equal(args.url,home);
+    assert.equal(args.surface,'adapter');assert.equal(args.page,input.page);return {page:input.page};
+ };
+ const run=()=>returnFromNoteError(opts,native,send,(f,args)=>f(args));
+ if(fault)await assert.rejects(run);else assert.equal((await run()).errorObservation.plainNotice,true);
+ assert.deepEqual(calls,fault?[]:['navigate']);
+}
+console.log('Plain comment notice: only one fixed background home return, unknown UI and changed targets rejected');

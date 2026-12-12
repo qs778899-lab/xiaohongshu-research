@@ -95,6 +95,7 @@ scripts/test_browser_target.py
 scripts/test_browser_concurrency.py
 scripts/test_caption_review.py
 scripts/test_comment_media_guard.py
+scripts/test_comment_return.py
 scripts/test_comment_structure_diagnostic.py
 scripts/test_comment_structure_dom.mjs
 scripts/test_concurrent_sessions.py
@@ -170,6 +171,7 @@ scripts/xhs_bridge_comment_media.py
 scripts/xhs_bridge_driver.mjs
 scripts/xhs_bridge_media.py
 scripts/xhs_browser.py
+scripts/xhs_comment_return.py
 scripts/xhs_comment_structure_diagnostic.py
 scripts/xhs_connector_health.mjs
 scripts/xhs_context.py

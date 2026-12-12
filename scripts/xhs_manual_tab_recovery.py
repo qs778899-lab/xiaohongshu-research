@@ -792,7 +792,8 @@ def finish_note(inspection_file):
 def code_fingerprint():
     base=Path(__file__).parent
     return {name:hashlib.sha256((base/name).read_bytes()).hexdigest() for name in
-            ('xhs_manual_tab_recovery.py','xhs_bridge.py','xhs_bridge_driver.mjs','xhs_note_recovery.py')}
+            ('xhs_manual_tab_recovery.py','xhs_bridge.py','xhs_bridge_driver.mjs','xhs_note_recovery.py',
+             'xhs_comment_return.py','xhs_note_link_return.py','xhs_note_link_return.mjs')}
 
 def authority(b):
     return {**{k:b.get(k) for k in AUTHORITY},
@@ -847,8 +848,12 @@ def validated_probe(probe_ref):
                'MANUAL_SOURCE_PROJECT_CHANGED')
     for field in ('context_id','account_uid','profile_guard_key','profile_label','runtime'):
         nr.require(probe['binding'].get(field)==parent.get(field),'MANUAL_PARENT_IDENTITY_CHANGED')
-    nr.require(user.get('user_statement') and user.get('normal_other_posts_statement'),'MANUAL_USER_RESTORATION_REQUIRED')
-    nr.require(all(nr.stamp(user['processed_at'])>nr.stamp(s['at']) for s in attempt['stops'].values()),'MANUAL_CONFIRMATION_PREDATES_STOP')
+    if attempt.get('comment_return') is True:
+        from xhs_comment_return import validate
+        validate(attempt,parent,probe['binding'])
+    else:
+        nr.require(user.get('user_statement') and user.get('normal_other_posts_statement'),'MANUAL_USER_RESTORATION_REQUIRED')
+        nr.require(all(nr.stamp(user['processed_at'])>nr.stamp(s['at']) for s in attempt['stops'].values()),'MANUAL_CONFIRMATION_PREDATES_STOP')
     search=check_pointer(inspected['capture'])
     nr.require(proof_args(search['url'])['stage']=='search','MANUAL_ACTUAL_SEARCH_REQUIRED')
     require_capture(search,probe['binding'],proof_args(search['url']))
@@ -963,10 +968,16 @@ def web_exceptions(project,b,keys):
     nr.require(Path(project).resolve()==Path(b['project']).resolve(),'MANUAL_PROJECT_CHANGED')
     nr.require(grant.get('authority')==authority(b),'MANUAL_AUTHORITY_CHANGED')
     nr.require(grant.get('code_fingerprint')==code_fingerprint(),'MANUAL_VALIDATOR_CHANGED')
-    nr.require(b.get('transport_surface')=='browser' and b.get('manual_single_tab') is True,'MANUAL_TRANSPORT_CHANGED')
-    nr.require(set(b.get('tabs',{}))=={'search','detail'} and
-               all(s.get('owned') is False for s in b['tabs'].values()),'MANUAL_USER_TAB_OWNERSHIP_CHANGED')
     probe,attempt,_=validated_probe(grant['probe']);validate_review(check_pointer(grant['review']),probe)
+    # Only a validated return can keep the original adapter session and exact page.
+    owned=attempt.get('comment_return') is True and b.get('transport_surface')=='adapter'
+    nr.require((owned or b.get('transport_surface')=='browser') and b.get('manual_single_tab') is True,'MANUAL_TRANSPORT_CHANGED')
+    nr.require(set(b.get('tabs',{}))=={'search','detail'} and
+               all(s.get('owned') is owned for s in b['tabs'].values()),'MANUAL_USER_TAB_OWNERSHIP_CHANGED')
+    if attempt.get('comment_return') is True:
+        nr.require(b.get('background_text_collection') is True and not b.get('foreground_window_roles')
+                   and b['manual_excluded_note_ids']==excluded_notes(check_pointer(attempt['parent'])),
+                   'COMMENT_BACKGROUND_SCOPE_CHANGED')
     nr.require(grant['stops']==attempt['stops']==nr.current_stops(keys),'MANUAL_STOP_CHANGED')
     expected=dict(probe['binding'],binding_name=b['binding_name'],manual_excluded_note_ids=b['manual_excluded_note_ids'])
     nr.require(authority(expected)==authority(b),'MANUAL_PROBE_BINDING_CHANGED')

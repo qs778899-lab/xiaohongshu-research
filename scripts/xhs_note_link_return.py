@@ -25,11 +25,14 @@ def validate_error(error,failed,target):
         nr.require(q.get(key)==parse_qs(f.query,keep_blank_values=True).get(key),'FAILED_LINK_PARAMETERS_CHANGED')
 
 
-def navigate_error(b,error,failed,target):
+def navigate_error(b,error,failed,target,*,comment_tab=None):
     slot=b['tabs']['detail'];runtime=b['runtime']
+    tab=comment_tab or {'tabId':slot['chrome_tab_id'],'windowId':slot['window_id']}
     cfg=dict(packageRoot=runtime['package_root'],contextId=b['context_id'],extensionVersion=bridge.effective_extension_version(b),
-             chromeTabId=slot['chrome_tab_id'],windowId=slot['window_id'],page=slot['page'],session=slot['session'],uid=b['account_uid'],
+             chromeTabId=tab['tabId'],windowId=tab['windowId'],page=slot['page'],session=slot['session'],uid=b['account_uid'],
              errorUrl=error,failedUrl=failed,targetUrl=target)
+    if comment_tab is not None:
+        cfg.update(commentHome=True,surface=b.get('transport_surface','adapter'))
     env={k:v for k,v in os.environ.items() if not k.startswith('OPENCLI_')}
     env.update(OPENCLI_CONFIG_DIR=runtime['config_dir'],OPENCLI_CACHE_DIR=runtime['cache_dir'])
     try:
