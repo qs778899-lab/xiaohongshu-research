@@ -59,6 +59,15 @@ class PipelineVisibility(unittest.TestCase):
         return recovery.recover_pending(self.project,'test',ids or [self.tid],
             driver_factory=Driver,verify_fix=fix)
 
+    def test_binding_exclusion_prevents_visibility_actions(self):
+        self.b['manual_excluded_note_ids']=[fixture.NOTE]
+        bridge.save_binding(self.project,'test',self.b)
+        before=self.f.project.task(self.tid)
+        self.assertFalse(self.invoke()['attempted'])
+        self.assertEqual(self.calls,[])
+        self.assertEqual(self.fixed,[])
+        self.assertEqual(self.f.project.task(self.tid),before)
+
     def test_activation_keeps_task_fault_and_review_state_until_real_probe(self):
         before=copy.deepcopy(self.f.project.task(self.tid))
         result=self.invoke()

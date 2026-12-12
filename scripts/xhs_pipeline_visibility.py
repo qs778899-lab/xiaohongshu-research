@@ -82,7 +82,7 @@ def recover_pending(project, name, task_ids=None, *, driver_factory=bridge.Drive
                 db.db.execute("SELECT id FROM tasks WHERE kind='native' ORDER BY priority,turn,updated,id")]
             known = {r[0] for r in db.db.execute('SELECT id FROM tasks')}
             candidates = [db.task(tid) for tid in ids if tid in known]
-            candidates = [t for t in candidates if eligible(t)]
+            candidates = [t for t in candidates if not bridge.excluded_by_binding(b,t) and eligible(t)]
             for task in candidates:
                 role = 'search' if task['payload']['stage'] == 'search' else 'detail'
                 if b.get('transport_surface') == 'browser' or b['tabs'][role].get('owned') is not True:

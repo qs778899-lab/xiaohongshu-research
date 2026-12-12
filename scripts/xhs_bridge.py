@@ -1458,9 +1458,13 @@ def background_text_allowed(binding,stage):
     return binding.get('background_text_collection') is True and stage in DOM_TEXT_STAGES
 
 
+def excluded_by_binding(binding,task):
+    return task.get('payload',{}).get('target') in binding.get('manual_excluded_note_ids',[])
+
+
 def prepare_target(project,b,driver,task,*,text_only=False,passive_profile=False):
     if task.get('payload',{}).get('stage')=='search':search_sort_label(task['payload'])
-    if task.get('payload',{}).get('target') in b.get('manual_excluded_note_ids',[]):
+    if excluded_by_binding(b,task):
         raise BridgeError('ORIGINAL_NOTE_ACCESS_UNRESOLVED')
     p=task['payload'];stage=p['stage'];role='search' if stage=='search' else 'detail'
     if passive_profile and (stage!='author' or text_only is not True or
@@ -2424,6 +2428,7 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
     result={'event':'checkpoint','reason':'batch_budget','processed_units':0};search_units=0
     root=Path(project)/'bridge';pause=root/'PAUSE';state=legacy.read_json(root/'scheduler.json',{})
     if pause.exists():driver.close();return {'event':'paused','reason':'requested','processed_units':0}
+    excluded_tasks=set()
     with batch_lock(root/'runner'):
         db=xp.Project(project);rounds.schema(db)
         try:
@@ -2453,6 +2458,11 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                     if t['status']!='pending' or p.get('stage') not in STAGES:continue
                     if allowed is not None and t['id'] not in allowed:continue
                     if selection_ids is not None and t['id'] not in selection_ids:continue
+                    # An inherited exclusion belongs to this binding, not the project.
+                    # Leave the task pending and avoid even a visibility or repair probe.
+                    if excluded_by_binding(b,t):
+                        excluded_tasks.add(t['id'])
+                        continue
                     if p['stage'] in {'roots','replies'}:t=sync_shared_comment_stall(db,t)
                     p=t['payload'];pr=p.get('bridge',{});fault=pr.get('fault',{})
                     reply_scope=active_discovered_reply_scope(db,t) if p['stage']=='replies' else None
@@ -2537,6 +2547,7 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
         except KeyboardInterrupt:
             legacy.write_json(pause,{'at':legacy.now(),'reason':'user_interrupted'});result.update(event='paused',reason='user_interrupted',processed_units=done)
         finally:db.close();driver.close()
+    if excluded_tasks:result['binding_excluded_tasks']=sorted(excluded_tasks)
     result['wall_seconds']=time.monotonic()-wall_started
     result['driver_metrics_scope']='driver_call_seconds_only'
     legacy.write_json(root/'handoff.json',result)

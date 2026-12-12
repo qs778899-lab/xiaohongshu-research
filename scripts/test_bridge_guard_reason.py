@@ -59,7 +59,7 @@ class GuardReasonTests(unittest.TestCase):
             yield  # pragma: no cover
         return lease
 
-    def run_work(self, lease, collect=None):
+    def run_work(self, lease, collect=None, ids=None):
         with patch.object(bridge, 'load_binding', return_value=self.binding), \
              patch.object(bridge, 'Driver', return_value=self.driver), \
              patch.object(bridge, 'lease', lease), \
@@ -67,8 +67,51 @@ class GuardReasonTests(unittest.TestCase):
              patch.object(bridge, 'save_binding') as save, \
              patch.object(bridge.time, 'sleep'):
             result = bridge.work(self.p.path, 'test', units=1, max_seconds=30,
-                                 interval=3, task_ids=[self.tid])
+                                 interval=3, task_ids=ids if ids is not None else [self.tid])
         return result, collector, save
+
+    def excluded_tasks(self):
+        note='a'*24
+        self.binding['manual_excluded_note_ids']=[note]
+        source=self.root/'card.json'
+        source.write_text(json.dumps({'url':'https://www.xiaohongshu.com/explore/'+note}))
+        manifest=self.root/'excluded.json'
+        manifest.write_text(json.dumps({'units':[
+            {'stage':stage,'target':note,'sources':[str(source)],'next':'Read observed scope'}
+            for stage in ('body','roots','replies')]}))
+        return native.import_manifest(self.p,manifest)['task_ids']
+
+    def test_excluded_note_and_dependency_do_not_block_next_query(self):
+        body,root,reply=self.excluded_tasks()
+        before=[self.p.task(t) for t in (body,root,reply)]
+        result,collector,_=self.run_work(lambda *a:nullcontext([]),lambda *a,**kw:{},
+                                         ids=[body,reply,self.tid])
+        self.assertEqual(result['processed_units'],1)
+        self.assertEqual(result['binding_excluded_tasks'],sorted([body,root,reply]))
+        self.assertEqual(collector.call_count,1)
+        self.assertEqual(collector.call_args.args[3]['id'],self.tid)
+        self.assertEqual(before,[self.p.task(t) for t in (body,root,reply)])
+
+    def test_only_excluded_scopes_do_not_consume_a_browser_turn(self):
+        ids=self.excluded_tasks()
+        with patch.object(bridge,'sync_shared_comment_stall') as sync:
+            result,collector,save=self.run_work(self.failed_lease(AssertionError('lease')),ids=ids)
+        self.assertEqual(result['binding_excluded_tasks'],sorted(ids))
+        self.assertEqual(result['processed_units'],0)
+        self.assertEqual(result['event'],'handoff')
+        sync.assert_not_called()
+        collector.assert_not_called()
+        save.assert_not_called()
+        with self.assertRaisesRegex(bridge.BridgeError,'ORIGINAL_NOTE_ACCESS_UNRESOLVED'):
+            bridge.prepare_target(self.p,self.binding,self.driver,self.p.task(ids[0]))
+
+    def test_exclusion_does_not_mask_account_stop_for_eligible_tasks(self):
+        ids=self.excluded_tasks()
+        result,collector,_=self.run_work(self.failed_lease(bridge.legacy.StopRun('Current stop')),
+                                         ids=ids+[self.tid])
+        self.assertEqual(result['reason'],'SHARED_STOP')
+        self.assertEqual(result['processed_units'],0)
+        collector.assert_not_called()
 
     def test_account_stop_does_not_become_a_stale_local_hold(self):
         before_task = self.p.task(self.tid)
