@@ -151,6 +151,40 @@ class ProfileNoteLinkTests(ProfileHeaderTests):
                     return value
                 with patch.object(self.driver,'call',side_effect=changed):
                     with self.assertRaisesRegex(b.BridgeError,'PROFILE_HEADER_UNCONFIRMED'):self.collect(links=True)
+    def restored(self):
+        slot=self.binding['tabs']['detail']
+        slot.update(owned=False,chrome_tab_id=4,window_id=7,session='same')
+        self.binding['tabs']['search']=slot
+        self.binding.update(manual_single_tab=True,manual_tab_revalidation={'file':'synthetic'},
+                            foreground_window_roles=[],state='ready',transport_surface='browser')
+        self.driver.visible=False
+        return slot
+
+    def test_passive_links_on_restored_tab_do_not_select_or_scroll(self):
+        self.restored()
+        before=self.project.task(self.tid)
+        with patch.object(b,'load_binding',return_value=self.binding),patch.object(b,'Driver',return_value=self.driver),\
+             patch.object(b,'lease',granted),patch.object(h,'browser_turn',turn),patch.object(b,'save_binding'):
+            result=h.collect(self.project.path,'test',self.tid,links=True)
+        self.assertTrue(result['ok'])
+        self.assertEqual(before,self.project.task(self.tid))
+        self.assertTrue(set(self.driver.actions)<={'metadata','identity','profile_links'})
+
+    def test_restored_passive_rejects_unverified_or_changed_target(self):
+        slot=self.restored()
+        for change in [dict(manual_tab_revalidation=None),dict(state='blocked'),dict(manual_single_tab=False),
+                       dict(transport_surface='adapter'),dict(foreground_window_roles=['search']),
+                       dict(tabs={'detail':slot,'search':dict(slot,chrome_tab_id=8)})]:
+            with self.subTest(change=change), self.assertRaisesRegex(b.BridgeError,'PASSIVE_PROFILE_BACKGROUND'):
+                b.prepare_target(self.project,dict(self.binding,**change),self.driver,self.project.task(self.tid),
+                                 text_only=True,passive_profile=True)
+        self.assertFalse(self.driver.actions)
+        slot['window_id']=8
+        with self.assertRaisesRegex(b.BridgeError,'TARGET_MISMATCH'):
+            b.prepare_target(self.project,self.binding,self.driver,self.project.task(self.tid),
+                             text_only=True,passive_profile=True)
+        self.assertNotIn('navigate',self.driver.actions)
+
     def test_real_preparation_never_activates_hidden_owned_profile(self):
         self.driver.visible=False;self.binding['tabs']['detail']['owned']=True
         self.binding['foreground_window_roles']=[];before=self.project.task(self.tid)

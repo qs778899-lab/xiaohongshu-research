@@ -1462,15 +1462,25 @@ def excluded_by_binding(binding,task):
     return task.get('payload',{}).get('target') in binding.get('manual_excluded_note_ids',[])
 
 
+def restored_background_role(binding,slot):
+    return (binding.get('manual_single_tab') is True and binding.get('manual_tab_revalidation')
+            and slot.get('owned') is False and type(slot.get('chrome_tab_id')) is int
+            and type(slot.get('window_id')) is int and not binding.get('foreground_window_roles'))
+
+
 def prepare_target(project,b,driver,task,*,text_only=False,passive_profile=False):
     if task.get('payload',{}).get('stage')=='search':search_sort_label(task['payload'])
     if excluded_by_binding(b,task):
         raise BridgeError('ORIGINAL_NOTE_ACCESS_UNRESOLVED')
     p=task['payload'];stage=p['stage'];role='search' if stage=='search' else 'detail'
-    if passive_profile and (stage!='author' or text_only is not True or
-            not background_text_allowed(b,stage) or b.get('tabs',{}).get(role,{}).get('owned') is not True or
-            authorized_window_mode(b,role)=='foreground'):
-        raise BridgeError('PASSIVE_PROFILE_BACKGROUND_ROLE_REQUIRED')
+    if passive_profile:
+        slot=b.get('tabs',{}).get(role,{})
+        restored=(restored_background_role(b,slot) and b.get('transport_surface')=='browser'
+                  and b.get('state')=='ready' and slot.get('page') and slot.get('session')
+                  and b['tabs'].get('search')==slot and not slot.get('navigation_intent'))
+        if (stage!='author' or text_only is not True or not background_text_allowed(b,stage)
+                or not (slot.get('owned') is True or restored) or authorized_window_mode(b,role)=='foreground'):
+            raise BridgeError('PASSIVE_PROFILE_BACKGROUND_ROLE_REQUIRED')
     url=observed_url(project.path,task)
     try:meta=verify_tab(driver,b,role)
     except BridgeError as exc:
@@ -1681,9 +1691,7 @@ def record_collection_failure(project, name, binding, driver, task, exc, keys):
     payload=task['payload'];stage=payload.get('stage')
     role='search' if stage=='search' else 'detail'
     slot=binding.get('tabs',{}).get(role,{})
-    restored=(binding.get('manual_single_tab') is True and binding.get('manual_tab_revalidation')
-              and slot.get('owned') is False and type(slot.get('chrome_tab_id')) is int
-              and type(slot.get('window_id')) is int and not binding.get('foreground_window_roles'))
+    restored=restored_background_role(binding,slot)
     if (isinstance(exc,BridgeError) and exc.code=='BACKGROUND_LAYOUT_UNSETTLED'
             and stage in {'search','author'} and binding.get('state')=='ready'
             and background_text_allowed(binding,stage) and (slot.get('owned') is True or restored)
