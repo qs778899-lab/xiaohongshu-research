@@ -143,6 +143,7 @@ scripts/test_publication_history.py
 scripts/test_queue_independent.py
 scripts/test_recall.py
 scripts/test_recovery.py
+scripts/test_registered_note.py
 scripts/test_registered_window_state.mjs
 scripts/test_research.py
 scripts/test_research_desk.py
@@ -206,6 +207,7 @@ scripts/xhs_public_reply_check.py
 scripts/xhs_queue.py
 scripts/xhs_recall.py
 scripts/xhs_recovery.py
+scripts/xhs_registered_note.py
 scripts/xhs_research.py
 scripts/xhs_research_desk.py
 scripts/xhs_rounds.py

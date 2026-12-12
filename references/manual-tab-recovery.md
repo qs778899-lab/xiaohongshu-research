@@ -191,3 +191,13 @@ xhs_project_tab.py --project P --parent-project SOURCE --binding CURRENT_PARENT 
 三次只读就绪检查均因 `CONTENT_LOADING / BACKGROUND_LAYOUT_UNSETTLED` 失败后，若 Codex 随后实际看见原窗口、原搜索的卡片恢复，可用 `xhs_observed_search_recovery.py --inspection ORIGINAL_INSPECTION --observation ACTUAL_OBSERVATION` 接续一次。观察须晚于全部失败，提供原 inspection 的文件/SHA、`reader=codex`、原账号/context/tab/page、准确 URL、带时区的 `observed_at`、具体 `summary`，并如实声明 `normal_search_visible / window_restored / no_access_warning=true`。
 
 入口在操作前持久化一次意图，重新核对原检查链、暂停、全部 STOP、同一目标及真实卡片，只读取原页，不导航、刷新、激活、创建标签或取消旧限制。失败不重放；访问限制更新共享 STOP。原错误和已读范围保留，成功仅产生搜索探针，仍须正常正文核验、Codex 实际审读及 `attest`，不自动解锁采集、标记任务完成或把观察声明当作患者证据。
+
+## 已验证后原后台标签失去选中状态
+
+如果用户确认已验证，原账号仅有一个已登记的后台研究标签，且在登记核对期间报告 USER_TAB_CHANGED，保留旧记录。仅当最初选中的公开正文仍在原窗口、原标签、原连接和原页面，网址完全相同且当前已失去选中状态时，可调用以下入口。
+
+```text
+python3 scripts/xhs_registered_note.py --attempt 原检查目录/attempt.json
+```
+
+入口不重试绑定，不操作前台。只读取原连接中唯一登记的那篇正文，检查前后分别核对页面和标签。出现同址多标签、目标变化、登录限制、原连接失效或身份不符时停止。读取前登记一次性记录。成功仍需继续 probe-search、probe-note，实际审读后再 attest。此检查独立于正常采集，原停止记录与受限帖子继续保留。
