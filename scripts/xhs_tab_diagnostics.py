@@ -59,6 +59,10 @@ def diagnose(project,name,authorization,reader=None):
                 'collection_permitted':False,'send_permitted':False,'verification_completed':False,
                 'restoration_attempt_consumed':False,'original_binding_unchanged':True,
                 'stop_unchanged':True,'next':'Select a source-supported candidate for the existing recovery workflow; do not adopt the first tab.'}
+        # A profile can contain unrelated tabs. Report hints by observed tab only.
+        hints=[tab['tabId'] for tab in metadata.get('tabs',[])
+               if manual.unassigned_note_message(tab) and type(tab.get('tabId')) is int]
+        if hints:result['unassigned_note_message_tabs']=hints
         folder=project/'bridge/profile-tab-diagnostics';folder.mkdir(parents=True,exist_ok=True)
         ref=manual.evidence(folder/(xp.digest(result)+'.json'),result)
         return dict(result,evidence=ref)

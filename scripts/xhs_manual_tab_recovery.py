@@ -274,6 +274,28 @@ def finish_inspection(attempt_file, verify_focus=False):
             raise
         finally:driver.close()
 
+def unassigned_note_message(tab):
+    """Label a generic redirect for triage only. Never infer a note or recovery."""
+    if not isinstance(tab,dict) or tab.get('pageKind')!='login_or_verification_page':
+        return False
+    url=tab.get('url')
+    if not isinstance(url,str) or any(ch.isspace() for ch in url):return False
+    try:
+        page=urlparse(url)
+        if (page.scheme!='https' or page.netloc!='www.xiaohongshu.com'
+                or page.path!='/website-login/error' or page.params or page.fragment):
+            return False
+        fields=parse_qs(page.query,keep_blank_values=True,strict_parsing=True,max_num_fields=6)
+    except ValueError:
+        return False
+    return (not set(fields)-{'error_code','error_msg','redirectPath','uuid','rejectUrl','verifyMsg'}
+            and fields.get('verifyMsg',[''])==['']
+            and all(len(v)==1 for v in fields.values())
+            and fields.get('error_code')==['300031']
+            and fields.get('error_msg')==['当前笔记暂时无法浏览']
+            and fields.get('redirectPath')==['https://www.xiaohongshu.com/explore'])
+
+
 def diagnose_active(project,parent_name,authorization):
     """Metadata-only diagnosis while stopped; no restoration claim or attempt consumed."""
     project=Path(project).resolve();xp.legacy.research_path(project)
@@ -290,6 +312,9 @@ def diagnose_active(project,parent_name,authorization):
             result['metadata']=driver.call('diagnose_active_user_tab',parent)
             result['status']='observed'
             result['next_action']='inspect_visible_verification_ui_without_navigation_or_collection'
+            if unassigned_note_message(result['metadata']):
+                result.update(unassigned_note_message=True,
+                              next_action='keep_stop_no_note_match_check_visible_prompt_before_requesting_verification')
         except bridge.BridgeError as exc:
             result.update(status='blocked',error=exc.code)
             result['next_action']={

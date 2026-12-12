@@ -44,7 +44,7 @@ class ManualTabTests(unittest.TestCase):
                 if action=='diagnose_active_user_tab':
                     if case.error:raise bridge.BridgeError(case.error)
                     return {'tabId':11,'windowId':22,'url':case.url,'active':True,
-                            'pageKind':'public_page_metadata_only','pageContentRead':False}
+                            'pageKind':getattr(case,'kind','public_page_metadata_only'),'pageContentRead':False}
                 if action=='active_user_tab':return {'tabId':11,'windowId':22,'url':case.url,'active':True}
                 if action=='adopt_user_tab' and case.adopt_error:raise bridge.BridgeError(case.adopt_error)
                 if action=='adopt_user_tab':return {'page':'A'*32,'url':case.url,'owned':False}
@@ -94,6 +94,32 @@ class ManualTabTests(unittest.TestCase):
         self.assertFalse((self.p/'bridge/manual-tab-recoveries').exists())
         self.assertFalse((self.p/'account-guard/manual-tab-attempts').exists())
         self.assertEqual(m.check_pointer(result['evidence'])['status'],'observed')
+
+    def test_unassigned_note_message_keeps_stop_and_needs_no_second_call(self):
+        from urllib.parse import urlencode
+        self.kind='login_or_verification_page'
+        self.url='https://www.xiaohongshu.com/website-login/error?'+urlencode(dict(
+            error_code='300031',error_msg='当前笔记暂时无法浏览',
+            redirectPath='https://www.xiaohongshu.com/explore',uuid='synthetic'))
+        before=self.stop.read_bytes()
+        with self.mocks():result=m.diagnose_active(self.p,'old','Inspect current metadata only.')
+        self.assertEqual(self.calls,['diagnose_active_user_tab'])
+        self.assertTrue(result['unassigned_note_message'])
+        self.assertIn('keep_stop',result['next_action'])
+        for key in ['collection_permitted','send_permitted','restoration_attempt_consumed','verification_completed']:
+            self.assertFalse(result[key])
+        self.assertNotIn('note_id',result)
+        self.assertEqual(self.stop.read_bytes(),before)
+        self.assertEqual(m.check_pointer(result['evidence'])['metadata']['url'],self.url)
+        blank=dict(pageKind=self.kind,url=self.url+'&rejectUrl=synthetic&verifyMsg=')
+        self.assertTrue(m.unassigned_note_message(blank))
+        for url in [self.url+'&verifyMsg=&verifyMsg=',self.url+'&verifyMsg=required',self.url+'&error_code=300031',self.url+'#other',
+                    self.url.replace('300031','300017'),self.url.replace('/error?','/captcha?'),
+                    self.url.replace('explore','explore%2F'+'a'*24),self.url.replace('www.','invalid.',1),
+                    self.url.replace('error_msg=','error_msg=other'),None,'https://[bad']:
+            with self.subTest(url=url):
+                self.assertFalse(m.unassigned_note_message({'pageKind':self.kind,'url':url}))
+        self.assertFalse(m.unassigned_note_message({'pageKind':'verification_page','url':self.url}))
 
     def test_diagnosis_distinguishes_execution_permission_from_browser_disconnect(self):
         self.error='CONNECTOR_PERMISSION_DENIED'

@@ -36,6 +36,18 @@ class ProfileDiagnosticTests(unittest.TestCase):
         self.assertEqual(t.manual.check_pointer(out['evidence'])['metadata'],{'tabs':[]})
         self.assertFalse((self.p/'bridge/manual-tab-recoveries').exists())
 
+    def test_note_message_belongs_only_to_the_observed_tab(self):
+        url=('https://www.xiaohongshu.com/website-login/error?error_code=300031'
+             '&error_msg=当前笔记暂时无法浏览&redirectPath=https://www.xiaohongshu.com/explore')
+        rows=[{'tabId':3,'pageKind':'verification_page','url':url.replace('/error?','/captcha?')},
+              {'tabId':7,'pageKind':'login_or_verification_page','url':url}]
+        with self.mocks():
+            out=t.diagnose(self.p,'old','Metadata only.',reader=lambda _: {'tabs':rows})
+        self.assertEqual(out['unassigned_note_message_tabs'],[7])
+        self.assertTrue(out['stop_unchanged'])
+        self.assertFalse(out['collection_permitted'])
+        self.assertEqual(t.manual.check_pointer(out['evidence'])['metadata']['tabs'],rows)
+
     def test_authorization_and_repository_destination_rejected_before_reader(self):
         def forbidden(_):raise AssertionError('reader called')
         with self.mocks(),self.assertRaisesRegex(bridge.BridgeError,'AUTHORIZATION_REQUIRED'):
