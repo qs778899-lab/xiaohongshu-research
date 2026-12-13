@@ -25,6 +25,29 @@ def view(*tasks, stop=None, decisions=None, text_read=()):
             "text_review_receipts": {tid: {"review_id": 1} for tid in text_read}}
 
 
+class BackgroundPageOptionTests(unittest.TestCase):
+    def test_cli_forwards_explicit_page1_option_and_default(self):
+        import xhs_bridge as bridge
+        from types import SimpleNamespace
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as folder:
+                argv = ['xhs_batch.py', '--project', folder, 'work', '--transport', 'bridge',
+                        '--binding', 'profile_alpha']
+                if enabled:
+                    argv.append('--allow-unsettled-page1')
+                with patch.object(sys, 'argv', argv), patch.object(bridge, 'work', return_value={}) as work, \
+                        patch.dict(sys.modules, {'xhs_pipeline_visibility': SimpleNamespace(
+                            recover_pending=lambda *a: {}, write_pending_scope=lambda *a: {})}), \
+                        patch('builtins.print'):
+                    batch.main()
+                self.assertIs(work.call_args.kwargs['allow_unsettled_page1'], enabled)
+
+    def test_option_rejects_truthy_strings_before_browser_setup(self):
+        import xhs_bridge as bridge
+        with self.assertRaisesRegex(bridge.BridgeError, 'INVALID_BACKGROUND_PAGE1_OPTION'):
+            bridge.work(Path('synthetic-project'), 'profile_alpha', allow_unsettled_page1='true')
+
+
 class ChoiceTests(unittest.TestCase):
     def test_stop_precedes_explicit_priority(self):
         result = batch.choose(view(task("a", "author"), stop={"reason": "461"}), task_ids=["a"])

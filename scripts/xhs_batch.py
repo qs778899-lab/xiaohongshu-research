@@ -531,6 +531,8 @@ def main():
             arg.add_argument("--binding", help="Explicit project bridge binding")
             arg.add_argument("--actor", choices=("codex", "gemini"), default="codex")
             arg.add_argument("--fast-mode", action="store_true")
+            arg.add_argument("--allow-unsettled-page1", action="store_true",
+                             help="Read the first background search page with unlaid-out cards; keep later pages pending")
             arg.add_argument("--search-round-robin", action="store_true",
                              help="Rotate fairly across ready search queries instead of exhausting one query first")
             arg.add_argument("--max-pages-per-search", type=int, default=None,
@@ -559,6 +561,7 @@ def main():
                     home_restore_authorization=args.home_restore_authorization,
                     actor=args.actor,
                     fast_mode=args.fast_mode,
+                    allow_unsettled_page1=args.allow_unsettled_page1,
                     search_round_robin=args.search_round_robin,
                     max_pages_per_search=args.max_pages_per_search,
                     emit=lambda value: print(json.dumps(value, ensure_ascii=False), flush=True) if value.get('event')=='unit' else None)

@@ -2420,11 +2420,12 @@ def observed_comment_ids(project,note):
     return ids
 
 
-def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=None,review_limit=20,search_pages=5,round_id=None,home_restore_authorization=None,*,actor='codex',fast_mode=False,non_blocking_review=False,max_review_backlog=20,jitter_seconds=0.0,deep_options=None,stop_event=None,search_round_robin=False,max_pages_per_search=None,**unused):
+def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=None,review_limit=20,search_pages=5,round_id=None,home_restore_authorization=None,*,actor='codex',fast_mode=False,non_blocking_review=False,max_review_backlog=20,jitter_seconds=0.0,deep_options=None,stop_event=None,search_round_robin=False,max_pages_per_search=None,allow_unsettled_page1=False,**unused):
     from xhs_batch import batch_lock,select_ready,routing_group
     import xhs_rounds as rounds
     wall_started=time.monotonic()
     if actor not in {'codex','gemini'}:raise BridgeError('INVALID_ACTOR')
+    if not isinstance(allow_unsettled_page1,bool):raise BridgeError('INVALID_BACKGROUND_PAGE1_OPTION')
     if not 1<=units<=100 or not 1<=max_seconds<=3600 or interval<3 or jitter_seconds<0 or jitter_seconds>interval or max_review_backlog<1:raise BridgeError('INVALID_BUDGET')
     if max_pages_per_search is not None and (not isinstance(max_pages_per_search,int) or not 1<=max_pages_per_search<=50):raise BridgeError('INVALID_BUDGET')
     validated_deep=_validate_deep_options(deep_options) if deep_options is not None else None
@@ -2507,6 +2508,7 @@ def work(project,name,units=10,max_seconds=300,interval=10,task_ids=None,emit=No
                                 else:
                                     extra={}
                                     if fast_mode:extra['fast_mode']=True
+                                    if allow_unsettled_page1:extra['allow_unsettled_page1']=True
                                     if validated_deep:extra['deep_options']=validated_deep
                                     r=collect_one(db,b,driver,task,**extra)
                             except Exception as exc:save_failure(project,name,b,exc,keys);raise
