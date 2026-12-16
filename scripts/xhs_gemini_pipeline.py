@@ -712,6 +712,7 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                  allow_unsettled_page1: bool = False,
                  cooldown_every: int = 12, cooldown_seconds: float = 18.0,
                  auto_attach_sources: bool = True, auto_recheck: bool = True,
+                 fallback_bindings: list[str] | None = None,
                  deep_options: dict | None = None, client: gc.GeminiClient | None = None,
                  driver=None, emit=None, clock=time.monotonic, sleep=time.sleep) -> dict:
     """Run dual-track async collection + parallel Gemini review (or collect-only / review-only)."""
@@ -846,15 +847,117 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                               'task_ids': [i['task_id'] for i in att['items']]})
         active_binding = binding_name
         auto_recheck_used = False
+        window_recovery_checks = 0
+        remaining_fallbacks = []
+        for fb in (fallback_bindings or []):
+            if fb and fb != binding_name and fb not in remaining_fallbacks:
+                remaining_fallbacks.append(fb)
+        blocked_uids: set[str] = set()
+        blocked_contexts: set[str] = set()
+        blocked_guard_keys: set[str] = set()
+        stats['active_binding'] = active_binding
+        stats['failovers'] = []
+        stats['tried_bindings'] = [active_binding]
         b = bridge.load_binding(project, active_binding)
         owned_driver = driver is None
         drv = driver or bridge.Driver(b['runtime'])
+
+        def _record_blocked(cur_b: dict) -> None:
+            if cur_b.get('account_uid'):
+                blocked_uids.add(cur_b['account_uid'])
+            if cur_b.get('context_id'):
+                blocked_contexts.add(cur_b['context_id'])
+            if cur_b.get('profile_guard_key'):
+                blocked_guard_keys.add(cur_b['profile_guard_key'])
+
+        def _try_failover(cur_b: dict, cur_name: str, reason: str, stop_detail: str, task_id: str | None = None):
+            nonlocal active_binding, auto_recheck_used
+            _record_blocked(cur_b)
+            while remaining_fallbacks:
+                cand = remaining_fallbacks.pop(0)
+                try:
+                    cb = bridge.load_binding(project, cand)
+                except Exception as load_exc:
+                    record_event({'event': 'binding_failover_skipped', 'binding': cand, 'reason': str(load_exc)})
+                    continue
+                if cb.get('state') != 'ready':
+                    record_event({'event': 'binding_failover_skipped', 'binding': cand, 'reason': f"state={cb.get('state')}"})
+                    continue
+                if (cb.get('account_uid') in blocked_uids
+                        or cb.get('context_id') in blocked_contexts
+                        or cb.get('profile_guard_key') in blocked_guard_keys):
+                    record_event({'event': 'binding_failover_skipped', 'binding': cand, 'reason': 'shares_blocked_identity'})
+                    continue
+                try:
+                    bridge.check_binding_stops(project, cb)
+                except legacy.ResearchError as stop_exc:
+                    record_event({'event': 'binding_failover_skipped', 'binding': cand, 'reason': getattr(stop_exc, 'code', str(stop_exc))})
+                    continue
+                nonlocal_drv = drv
+                if owned_driver and cb.get('runtime') != cur_b.get('runtime'):
+                    try:
+                        nonlocal_drv.close()
+                    except Exception:
+                        pass
+                    nonlocal_drv = bridge.Driver(cb['runtime'])
+                active_binding = cand
+                auto_recheck_used = False
+                stats['active_binding'] = cand
+                stats['tried_bindings'].append(cand)
+                fo = {
+                    'from_binding': cur_name,
+                    'to_binding': cand,
+                    'from_context_id': cur_b.get('context_id'),
+                    'to_context_id': cb.get('context_id'),
+                    'reason': reason,
+                    **({'task_id': task_id} if task_id else {}),
+                }
+                stats['failovers'].append(fo)
+                record_event({'event': 'binding_failover', **fo,
+                              **({'stop_detail': stop_detail} if stop_detail and stop_detail != reason else {})})
+                return True, cb, nonlocal_drv
+            return False, cur_b, drv
+
+        def _stop_or_failover(cur_b: dict, reason: str, stop_detail: str, task_id: str | None = None, *, event_name: str = 'access_stop_or_blocked') -> bool:
+            nonlocal b, drv
+            switched, new_b, new_drv = _try_failover(cur_b, active_binding, reason, stop_detail, task_id=task_id)
+            if switched:
+                b = new_b
+                drv = new_drv
+                return True
+            access_stopped.set()
+            stop_event.set()
+            stats['stop_reason'] = reason
+            if stop_detail and stop_detail != reason:
+                stats['stop_detail'] = stop_detail
+            ev = {'event': event_name, 'reason': reason}
+            if stop_detail and stop_detail != reason:
+                ev['stop_detail'] = stop_detail
+            if task_id:
+                ev['task_id'] = task_id
+            record_event(ev)
+            return False
+
         validated_deep = bridge._validate_deep_options(deep_options or DEFAULT_DEEP_OPTIONS)
         active_note: str | None = None
         idle_polls = 0
         search_task_counts: dict[str, int] = {}
         thread_task_counts: dict[str, int] = {}
         try:
+            # Preflight active binding health so a stopped primary cleanly fails over before unit 1.
+            preflight_reason = None
+            preflight_detail = ''
+            if b.get('state') != 'ready':
+                preflight_reason = 'BINDING_NOT_READY'
+                preflight_detail = f"state={b.get('state')}"
+            else:
+                try:
+                    bridge.check_binding_stops(project, b)
+                except legacy.ResearchError as pre_exc:
+                    preflight_reason = 'SHARED_STOP' if isinstance(pre_exc, legacy.StopRun) else getattr(pre_exc, 'code', 'CONNECTOR_ERROR')
+                    preflight_detail = str(pre_exc)
+            if preflight_reason and not _stop_or_failover(b, preflight_reason, preflight_detail):
+                return
             while stats['units_collected'] < units and clock() - started < max_seconds:
                 if pause_file.exists():
                     stats['stop_reason'] = 'paused_requested'
@@ -897,6 +1000,23 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                         review_progress_event.clear()
                         review_progress_event.wait(timeout=0.25)
                         continue
+                    # Bounded local continuation is separate from account verification.
+                    # The saved scope still includes held and unreviewed tasks.
+                    if window_recovery_checks < 2 and max_seconds - (clock() - started) >= 30:
+                        from xhs_pipeline_visibility import recover_pending
+                        window_recovery_checks += 1
+                        try:
+                            recovery = recover_pending(project, active_binding, task_ids)
+                        except legacy.ResearchError as exc:
+                            w_reason = getattr(exc, 'code', 'SHARED_STOP')
+                            w_detail = gc.sanitize_error_text(str(exc))
+                            if _stop_or_failover(b, w_reason, w_detail, event_name='window_continuation_stopped'):
+                                continue
+                            break
+                        if recovery.get('attempted') or recovery.get('probe'):
+                            record_event({'event': 'local_window_continuation', **recovery})
+                        if (recovery.get('probe') or {}).get('snapshot'):
+                            continue
                     stats['stop_reason'] = 'no_runnable_tasks'
                     break
                 idle_polls = 0
@@ -950,6 +1070,32 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                             finally:
                                 db.close()
                         r = {'local_gap': reason}
+                    elif (reason == 'UNEXPECTED_TARGET_CHANGE' and b.get('allow_home_restore')
+                          and b.get('tabs', {}).get('search' if stage == 'search' else 'detail', {}).get('owned') is True):
+                        role = 'search' if stage == 'search' else 'detail'
+                        restored = False
+                        try:
+                            with bridge.lease(project, b):
+                                bridge.restore_owned_home(project, active_binding, b, drv, role)
+                            with db_lock, xp.project_lock(project):
+                                db = _open_project(project)
+                                try:
+                                    bridge.hold_task(db, task['id'], 'UNEXPECTED_TARGET_CHANGE')
+                                finally:
+                                    db.close()
+                            b['state'] = 'ready'
+                            b.pop('last_error', None)
+                            bridge.save_binding(project, active_binding, b)
+                            record_event({'event': 'owned_home_restored', 'task_id': task['id'], 'role': role})
+                            r = {'local_gap': 'UNEXPECTED_TARGET_CHANGE', 'restored_original_target': True}
+                            restored = True
+                        except Exception as restore_exc:
+                            reason = 'SHARED_STOP' if isinstance(restore_exc, legacy.StopRun) else getattr(restore_exc, 'code', reason)
+                            stop_detail = str(restore_exc)
+                        if not restored:
+                            if _stop_or_failover(b, reason, stop_detail, task['id']):
+                                continue
+                            break
                     elif (isinstance(exc, legacy.StopRun) and stop_detail == 'MANUAL_VALIDATOR_CHANGED'
                           and auto_recheck and not auto_recheck_used):
                         auto_recheck_used = True
@@ -965,25 +1111,13 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
                                           'task_id': task['id']})
                             continue
                         except Exception as re_exc:
-                            access_stopped.set()
-                            stop_event.set()
-                            stats['stop_reason'] = reason
-                            stats['stop_detail'] = stop_detail
                             stats['auto_recheck_error'] = gc.sanitize_error_text(str(re_exc))
-                            record_event({'event': 'access_stop_or_blocked', 'reason': reason,
-                                          'stop_detail': stop_detail,
-                                          'auto_recheck_error': stats['auto_recheck_error'],
-                                          'task_id': task['id']})
+                            if _stop_or_failover(b, reason, stop_detail, task['id']):
+                                continue
                             break
                     else:
-                        access_stopped.set()
-                        stop_event.set()
-                        stats['stop_reason'] = reason
-                        if stop_detail and stop_detail != reason:
-                            stats['stop_detail'] = stop_detail
-                        record_event({'event': 'access_stop_or_blocked', 'reason': reason,
-                                      **({'stop_detail': stop_detail} if stop_detail and stop_detail != reason else {}),
-                                      'task_id': task['id']})
+                        if _stop_or_failover(b, reason, stop_detail, task['id']):
+                            continue
                         break
 
                 with db_lock, xp.project_lock(project):
@@ -1046,6 +1180,8 @@ def run_pipeline(project: Path, binding_name: str, *, research_goal: str = '',
         'access_stopped': access_stopped.is_set(),
         **stats,
     }
+    from xhs_pipeline_visibility import write_pending_scope
+    summary['pending_scope'] = write_pending_scope(project, task_ids)
     record_event(summary)
     return summary
 
@@ -1636,6 +1772,8 @@ def main() -> int:
                    help='Automatically attach already-captured observed URLs to pending tasks missing one.')
     r.add_argument('--auto-recheck', action=argparse.BooleanOptionalAction, default=True,
                    help='Automatically run read-only same-page recheck+attest once on MANUAL_VALIDATOR_CHANGED.')
+    r.add_argument('--fallback-bindings', default='',
+                   help='Comma-separated ready binding names on distinct Chrome/XHS accounts to fail over to on access stop.')
     r.add_argument('--fast-model')
     r.add_argument('--deep-model')
     r.add_argument('--vision-model')
@@ -1748,6 +1886,7 @@ def main() -> int:
         if args.task_list:
             from xhs_batch import parse_task_ids
             explicit_ids = parse_task_ids(args.task_list)
+        fallback_list = [s.strip() for s in args.fallback_bindings.split(',') if s.strip()] if args.fallback_bindings else None
         result = run_pipeline(
             args.project, args.binding, research_goal=args.research_goal, mode=args.mode,
             units=args.units, max_seconds=args.max_seconds, interval=args.interval, jitter=args.jitter,
@@ -1760,6 +1899,7 @@ def main() -> int:
             allow_unsettled_page1=args.allow_unsettled_page1,
             cooldown_every=args.cooldown_every, cooldown_seconds=args.cooldown_seconds,
             auto_attach_sources=args.auto_attach_sources, auto_recheck=args.auto_recheck,
+            fallback_bindings=fallback_list,
             client=cli,
             emit=lambda ev: print(json.dumps(ev, ensure_ascii=False), flush=True),
         )

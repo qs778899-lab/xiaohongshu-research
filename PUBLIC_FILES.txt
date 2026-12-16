@@ -230,3 +230,4 @@ scripts/xhs_tab_diagnostics.py
 scripts/xhs_tab_diagnostics.mjs
 scripts/test_tab_diagnostics.py
 scripts/test_tab_diagnostics.mjs
+scripts/test_multi_profile_failover.py

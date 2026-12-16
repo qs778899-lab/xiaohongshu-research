@@ -573,11 +573,82 @@ def _finish_binding_fork(p,b,record,sha,keys,driver=None,resuming=False):
 SUPPORTED_EXTENSION_VERSIONS = {'1.0.26', '1.0.27', '1.0.28'}
 
 
-def bind(project, name, runtime, context_id, profile_label, account_uid, profile_guard_key, authorization, web_authorization=None, extension_version='1.0.26'):
+def check_binding_stops(project, b):
+    """Read-only check verifying no active STOP blocks this binding or its account."""
+    project = Path(project)
+    assert_web_project_access(project, b['account_uid'])
+    exceptions = web_authorization_exceptions(project, b)
+    from xhs_note_recovery import FORK_KIND, fork_path
+    is_fork = bool(b.get('web_parent_authorization') or b.get('binding_kind') == FORK_KIND
+                   or fork_path(project, 'names', b['binding_name']).exists())
+    note_recovery = ({'project': str(project), 'binding': b['binding_name']}
+                     if b.get('note_unavailable_recovery') or is_fork or b.get('manual_tab_revalidation') or b.get('auto_bootstrap_revalidation')
+                     else None)
+    keys = identity.related_keys(b.get('profile_guard_key'), b.get('account_uid'))
+    identity.check_stops(keys, web_stop_exceptions=exceptions, web_note_recovery=note_recovery)
+
+
+def _discover_profile_uid(project, runtime, context_id, profile_guard_key, extension_version, authorization):
+    """Create one owned background /explore tab on context_id and discover its logged-in UID."""
+    driver = Driver(runtime)
+    try:
+        driver.call('doctor')
+        profiles = connected_profiles(driver)
+        connected = [p for p in profiles if p['contextId'] == context_id]
+        if len(connected) != 1:
+            raise BridgeError('SPECIFIED_PROFILE_OFFLINE')
+        if connected[0].get('extensionVersion') != extension_version:
+            raise BridgeError('EXTENSION_CHANGED_RECHECK_REQUIRED')
+        identity.check_stops(identity.related_keys(profile_key=profile_guard_key))
+        session = 'xhs-' + uuid.uuid4().hex
+        probe_b = {
+            'format': VERSION,
+            'project': str(Path(project).resolve()),
+            'context_id': context_id,
+            'account_uid': '',
+            'profile_guard_key': profile_guard_key,
+            'session': session,
+            'extension_version': extension_version,
+            'authorization': authorization,
+            'tabs': {'search': {'session': session + '-search', 'owned': False, 'state': 'creation_pending'}},
+        }
+        tab = driver.call('create', probe_b, 'search')
+        page = tab.get('page', '')
+        if not isinstance(page, str) or not re.fullmatch(r'[A-Fa-f0-9]{32}', page):
+            raise BridgeError('TAB_CREATE_OUTCOME_UNKNOWN')
+        probe_b['tabs']['search'].update(page=page, owned=True, state='created', last_url='https://www.xiaohongshu.com/explore')
+        last_exc = None
+        for attempt in range(4):
+            try:
+                meta = driver.call('metadata', probe_b, 'search')
+                if meta.get('page') != page:
+                    raise BridgeError('TARGET_MISMATCH')
+                if meta.get('url') in {'', 'about:blank', 'https://www.xiaohongshu.com/', 'https://www.xiaohongshu.com'}:
+                    raise BridgeError('CONTENT_LOADING')
+                safe_url(meta['url'])
+                ident = driver.call('identity', probe_b, 'search', discoverUid=True)
+                uid = ident.get('uid', '')
+                identity.uid_key(uid)
+                if ident.get('page') and ident['page'] != page:
+                    raise BridgeError('TARGET_MISMATCH')
+                probe_b['account_uid'] = uid
+                probe_b['tabs']['search'].update(last_url=meta['url'], verified_at=legacy.now())
+                return uid, session, probe_b['tabs']
+            except BridgeError as exc:
+                last_exc = exc
+                if attempt == 3 or exc.code not in {'IDENTITY_UNCONFIRMED', 'CONTENT_LOADING', 'SCOPE_CHANGED'}:
+                    raise
+                time.sleep(1)
+        raise last_exc
+    finally:
+        driver.close()
+
+
+def bind(project, name, runtime, context_id, profile_label, account_uid=None, profile_guard_key=None, authorization='', web_authorization=None, extension_version='1.0.26', auto_identity=False):
     legacy.research_path(project)
     existed=binding_path(project,name).exists()
     try:
-        return _bind(project,name,runtime,context_id,profile_label,account_uid,profile_guard_key,authorization,web_authorization,extension_version=extension_version)
+        return _bind(project,name,runtime,context_id,profile_label,account_uid,profile_guard_key,authorization,web_authorization,extension_version=extension_version,auto_identity=auto_identity)
     except legacy.ResearchError as exc:
         # A preflight STOP can occur before any tab is created. Persist that
         # specific failure instead of leaving a misleading provisioning state.
@@ -586,12 +657,19 @@ def bind(project, name, runtime, context_id, profile_label, account_uid, profile
         raise
 
 
-def _bind(project, name, runtime, context_id, profile_label, account_uid, profile_guard_key, authorization, web_authorization=None, extension_version='1.0.26'):
-    identity.uid_key(account_uid)
+def _bind(project, name, runtime, context_id, profile_label, account_uid, profile_guard_key, authorization, web_authorization=None, extension_version='1.0.26', auto_identity=False):
     if extension_version not in SUPPORTED_EXTENSION_VERSIONS: raise BridgeError('EXTENSION_CHANGED_RECHECK_REQUIRED')
     if binding_path(project, name).exists(): raise BridgeError('BINDING_ALREADY_EXISTS_USE_RECOVER')
     if not re.fullmatch(r'[\w-]{1,128}', context_id): raise BridgeError('INVALID_CONTEXT_ID')
     if not authorization.strip(): raise BridgeError('AUTHORIZATION_BASIS_REQUIRED')
+    pre_tabs = {}
+    session = 'xhs-' + uuid.uuid4().hex
+    if auto_identity:
+        if not profile_guard_key:
+            profile_guard_key = hashlib.sha256(f'xiaohongshu-chrome-profile\0{context_id}'.encode()).hexdigest()
+        account_uid, session, pre_tabs = _discover_profile_uid(project, runtime, context_id, profile_guard_key, extension_version, authorization)
+    else:
+        identity.uid_key(account_uid)
     driver = Driver(runtime)
     driver.call('doctor')
     profiles = connected_profiles(driver)
@@ -601,8 +679,8 @@ def _bind(project, name, runtime, context_id, profile_label, account_uid, profil
     identity.associate(account_uid, profile_guard_key)
     b = {'format': VERSION, 'binding_name':name, 'project': str(Path(project).resolve()), 'profile_label': profile_label,
          'context_id': context_id, 'account_uid': account_uid, 'profile_guard_key': profile_guard_key,
-         'session': 'xhs-'+uuid.uuid4().hex, 'runtime': runtime, 'extension_version':extension_version,
-         'tabs': {}, 'authorization': authorization, 'state':'provisioning', 'created_at':legacy.now()}
+         'session': session, 'runtime': runtime, 'extension_version':extension_version,
+         'tabs': pre_tabs, 'authorization': authorization, 'state':'provisioning', 'created_at':legacy.now()}
     if web_authorization is not None:
         attach_web_authorization(project, b, web_authorization)
     # Journal each tab immediately; uncertain creation is never blindly retried.
@@ -614,6 +692,8 @@ def _bind(project, name, runtime, context_id, profile_label, account_uid, profil
             b['state']='ready';save_binding(project,name,b)
         except Exception as exc:
             save_failure(project,name,b,exc,keys);raise
+        finally:
+            driver.close()
     return {k:b[k] for k in ('profile_label','context_id','session','state','tabs')}
 
 
@@ -2576,9 +2656,11 @@ def main():
         a=s.add_parser(name);a.add_argument('--runtime',required=True,type=Path)
         if name=='doctor':a.add_argument('--start-connector',action='store_true')
     a=s.add_parser('bind');a.add_argument('--runtime',required=True,type=Path)
-    for name in ('binding','context-id','profile-label','account-uid','profile-guard-key','authorization'):a.add_argument('--'+name,required=True)
+    for name in ('binding','context-id','profile-label','authorization'):a.add_argument('--'+name,required=True)
+    for name in ('account-uid','profile-guard-key'):a.add_argument('--'+name,required=False)
+    a.add_argument('--auto-identity',action='store_true')
     a.add_argument('--web-authorization',type=Path)
-    a.add_argument('--extension-version',choices=('1.0.26','1.0.27'),default='1.0.26')
+    a.add_argument('--extension-version',choices=sorted(SUPPORTED_EXTENSION_VERSIONS),default='1.0.26')
     a=s.add_parser('fork-binding')
     for name in ('parent','binding','intent','authorization'):a.add_argument('--'+name,required=True)
     for name in ('status','recover','release'):
@@ -2594,7 +2676,10 @@ def main():
     a=s.add_parser('diagnose-error');a.add_argument('--binding',required=True);a.add_argument('--role',choices=['search','detail'],required=True);a.add_argument('--file',required=True,type=Path)
     a=p.parse_args()
     if a.command in {'doctor','profiles'}:result=Driver(legacy.read_json(a.runtime)).call(a.command,startConnector=getattr(a,'start_connector',False))
-    elif a.command=='bind':result=bind(a.project,a.binding,legacy.read_json(a.runtime),a.context_id,a.profile_label,a.account_uid,a.profile_guard_key,a.authorization,a.web_authorization,extension_version=a.extension_version)
+    elif a.command=='bind':
+        if not a.auto_identity and (not a.account_uid or not a.profile_guard_key):
+            p.error('--account-uid and --profile-guard-key are required unless --auto-identity is set')
+        result=bind(a.project,a.binding,legacy.read_json(a.runtime),a.context_id,a.profile_label,a.account_uid,a.profile_guard_key,a.authorization,a.web_authorization,extension_version=a.extension_version,auto_identity=a.auto_identity)
     elif a.command=='fork-binding':result=fork_binding(a.project,a.parent,a.binding,a.intent,a.authorization)
     elif a.command=='status':
         b=load_binding(a.project,a.binding);result={k:b.get(k) for k in ('state','profile_label','context_id','account_uid','session','tabs','last_error','last_success')}

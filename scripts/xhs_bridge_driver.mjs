@@ -397,7 +397,7 @@ export function inspectDom(opts) {
     if (m) { restrictedHint = m[0]; break; }
   }
   if (restrictedHint) return accessStop('restricted_dialog', {dialogHint: restrictedHint});
-  if (!uid || !opts.guardOnly) {
+  if (!uid || !opts.guardOnly || opts.discoverUid) {
     const bodyRiskText = String(document.body?.innerText || '').trim();
     const bodyRiskMatch = bodyRiskText.match(/为了您的账号安全[，,\s]*请退出应用重新操作|账号安全异常|访问频次异常|操作频繁请稍后/);
     if (bodyRiskMatch) return accessStop('security_risk_page', {pageHint: bodyRiskMatch[0].slice(0, 120)});
@@ -407,7 +407,7 @@ export function inspectDom(opts) {
       return {error:'IDENTITY_UNCONFIRMED'};
     }
   }
-  if (uid !== opts.uid) return {error:'ACCOUNT_MISMATCH'};
+  if (!opts.discoverUid && uid !== opts.uid) return {error:'ACCOUNT_MISMATCH'};
   const targetPath=p=>p.replace(/^\/user\/profile\/[a-f0-9]{24}\/([a-f0-9]{24})\/?$/, '/explore/$1').replace(/^\/search_result\/([a-f0-9]{24})\/?$/, '/explore/$1').replace(/\/$/,'');
   if (opts.expectedPath && targetPath(u.pathname) !== targetPath(opts.expectedPath)) return {error:'TARGET_MISMATCH'};
   if (opts.query && u.searchParams.get('keyword') !== opts.query) return {error:'QUERY_MISMATCH'};
@@ -2047,7 +2047,7 @@ async function main(cfg) {
       if (data.error) throw new Error(data.error);
       return {...data,page:actualPage,windowId:target.windowId ?? null};
     }
-    const opts={uid:cfg.uid,guardOnly:true};
+    const opts={uid:cfg.uid,guardOnly:true,...(cfg.action==='identity'&&cfg.discoverUid===true?{discoverUid:true}:{})};
     const check=await evaluateOnce(`(${domSource(inspectDom)})(${JSON.stringify(opts)})`);
     if (check.error) throw new Error(check.error);
     if (cfg.action==='identity') return {...check,page:actualPage,windowId:target.windowId ?? null};
