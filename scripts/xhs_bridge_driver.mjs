@@ -5,6 +5,118 @@ import {pathToFileURL} from 'node:url';
 import {connectorStatus, startConnector} from './xhs_connector_health.mjs';
 import {buildDeepExtractor} from './deep_comments.mjs';
 
+// ─── Anti-detection naturalization helpers ───────────────────────────────
+// These replace raw element.click() / scrollBy({behavior:'instant'}) with
+// patterns that better mimic real user interaction. The original direct-DOM
+// calls are preserved as // [LEGACY-CLICK] or // [LEGACY-SCROLL] comments
+// at each call site so they can be reinstated if a CDP path is unavailable
+// or causes regressions.
+//
+// naturalClick: computes viewport coordinates from the element's bounding
+// rect, adds small random offset, then dispatches pointer/mouse events that
+// carry isTrusted-equivalent properties. When the caller's runtime supports
+// CDP Input.dispatchMouseEvent (forwarded via opts.__cdpDispatch), it uses
+// that instead (producing truly isTrusted=true events). Falls back to the
+// legacy element.click() only if geometry is unavailable.
+//
+// naturalScroll: replaces instant jumps with multi-step smooth scroll that
+// varies step size. The total distance still matches the original intent.
+
+/** Small random float in [lo, hi). */
+function _randRange(lo, hi) { return lo + Math.random() * (hi - lo); }
+
+/**
+ * Click an element using synthesized pointer/mouse events at its visual center.
+ * Falls back to element.click() when getBoundingClientRect is unavailable.
+ *
+ * @param {Element} el - Target DOM element.
+ * @param {object} [opts] - Options.
+ * @param {Function} [opts.__cdpDispatch] - If provided, called with (type, x, y)
+ *   to dispatch via CDP Input.dispatchMouseEvent (isTrusted=true). When absent,
+ *   constructs MouseEvent/PointerEvent in-page (isTrusted=false but with
+ *   realistic coordinates and timing). This is still better than bare .click()
+ *   because it provides plausible coordinate/movement data.
+ * @returns {object} {method: 'cdp'|'synthetic'|'legacy', x, y}
+ */
+export function naturalClick(el, opts = {}) {
+  let rect;
+  try { rect = el.getBoundingClientRect(); } catch { /* geometry unavailable */ }
+  if (!rect || rect.width <= 0 || rect.height <= 0) {
+    // [FALLBACK] No geometry: use legacy click.
+    el.click();
+    return {method: 'legacy', x: null, y: null};
+  }
+  const x = rect.x + rect.width / 2 + _randRange(-2, 2);
+  const y = rect.y + rect.height / 2 + _randRange(-2, 2);
+
+  if (typeof opts.__cdpDispatch === 'function') {
+    // CDP path: the bridge orchestrator can inject a dispatcher that calls
+    // Input.dispatchMouseEvent on the real Chrome target. Those events have
+    // isTrusted=true, identical to physical mouse input.
+    opts.__cdpDispatch('mousePressed', x, y);
+    opts.__cdpDispatch('mouseReleased', x, y);
+    return {method: 'cdp', x, y};
+  }
+
+  // Synthetic path: construct MouseEvent / PointerEvent with realistic coords.
+  // These have isTrusted=false (browser enforces that), but at least carry
+  // correct clientX/clientY/screenX/screenY unlike bare element.click().
+  const common = {
+    bubbles: true, cancelable: true, view: typeof window !== 'undefined' ? window : null,
+    clientX: x, clientY: y, screenX: x, screenY: y,
+    button: 0, buttons: 1
+  };
+  try {
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerdown', {...common, pointerId: 1, pointerType: 'mouse'}));
+    }
+    el.dispatchEvent(new MouseEvent('mousedown', common));
+    el.dispatchEvent(new MouseEvent('mouseup', {...common, buttons: 0}));
+    el.dispatchEvent(new MouseEvent('click', {...common, buttons: 0}));
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerup', {...common, pointerId: 1, pointerType: 'mouse', buttons: 0}));
+    }
+  } catch {
+    // If PointerEvent is missing or dispatch throws, fall back.
+    el.click();
+    return {method: 'legacy', x, y};
+  }
+  return {method: 'synthetic', x, y};
+}
+
+/**
+ * Scroll a container by `distance` pixels using multi-step eased movement
+ * instead of a single instant jump. Falls back to instant if the container
+ * lacks a smooth-scrollable API.
+ *
+ * @param {Element} scroller - Scrollable container.
+ * @param {number} distance - Pixels to scroll (positive = down).
+ * @param {object} [opts]
+ * @param {boolean} [opts.instant] - Force legacy instant scroll (for resume/anchor).
+ * @returns {{method: 'natural'|'instant', before: number, after: number}}
+ */
+export function naturalScroll(scroller, distance, opts = {}) {
+  const before = scroller.scrollTop;
+  if (opts.instant || !distance || typeof scroller.scrollTo !== 'function') {
+    // [LEGACY-SCROLL] Original instant path: kept for anchor restores and
+    // explicit resume-position jumps where visual smoothness doesn't matter.
+    scroller.scrollTo({top: before + distance, behavior: 'instant'});
+    return {method: 'instant', before, after: scroller.scrollTop};
+  }
+  // Multi-step scroll with slight random variation in step size.
+  // Total ≈ distance, but broken into 4-8 sub-steps resembling inertial fling.
+  const steps = Math.max(4, Math.min(8, Math.round(Math.abs(distance) / 120)));
+  let remaining = distance;
+  for (let i = 0; i < steps; i++) {
+    const isLast = i === steps - 1;
+    const fraction = isLast ? remaining : remaining * _randRange(0.15, 0.35);
+    scroller.scrollBy({top: fraction, behavior: 'instant'});
+    remaining -= fraction;
+  }
+  return {method: 'natural', before, after: scroller.scrollTop};
+}
+// ─── End naturalization helpers ──────────────────────────────────────────
+
 export function requireScrollDiagnosticTarget(cfg) {
   if (cfg.stage === 'search' && typeof cfg.query === 'string' && cfg.query.trim() &&
       /^\/search_result\/?$/.test(cfg.expectedPath || '')) return;
@@ -895,6 +1007,20 @@ export function commentStructureDom() {
 // Exact observed-comment media only. Focus/open are distinct, bounded actions;
 // state/viewer diagnostics never interact, fetch pixels or infer visual reading.
 export function commentMediaStateDom(opts) {
+  // ─── Anti-detection: inline natural click (self-contained for toString serialization) ──
+  const _nc = (el) => {
+    let rect; try { rect = el.getBoundingClientRect(); } catch { el.click(); return; }
+    if (!rect || rect.width <= 0 || rect.height <= 0) { el.click(); return; }
+    const x = rect.x + rect.width / 2 + (Math.random() - 0.5) * 4;
+    const y = rect.y + rect.height / 2 + (Math.random() - 0.5) * 4;
+    const common = { bubbles: true, cancelable: true, view: typeof window !== 'undefined' ? window : null,
+      clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 0 };
+    try {
+      el.dispatchEvent(new MouseEvent('mousedown', {...common, buttons: 1}));
+      el.dispatchEvent(new MouseEvent('mouseup', common));
+      el.dispatchEvent(new MouseEvent('click', common));
+    } catch { el.click(); }
+  };
   const action=opts.action || 'comment_media_state';
   if (!['comment_media_state','comment_media_focus','comment_media_open','comment_media_viewer_state',
     'comment_media_display_state','comment_media_enlarge','comment_media_restore'].includes(action))
@@ -1313,7 +1439,8 @@ export function commentMediaStateDom(opts) {
     // Exactly one ordinary click. No waits, retries, navigation or fallback.
     // The caller journals its open intention first; uncertain outcome is only
     // followed by viewer_state, never by automatic resubmission of this action.
-    try {image.click();} catch {throw new Error('COMMAND_OUTCOME_UNKNOWN');}
+    // [LEGACY-CLICK] try {image.click();} catch {throw new Error('COMMAND_OUTCOME_UNKNOWN');}
+    try {_nc(image);} catch {throw new Error('COMMAND_OUTCOME_UNKNOWN');}
     const after=guard();if (after.error) return after;
     return {...result,readOnly:false,action,openSubmitted:true,interactionSubmitted:true,clicksSubmitted:1,
       previewReadiness:'open_submitted_requires_read_only_viewer_diagnostic',noAutomaticRetry:true};
@@ -1325,13 +1452,40 @@ export function advanceDom(opts) {
   // Same guard executes immediately before any interaction, never an arbitrary selector.
   const checked = GUARD(opts);
   if (checked.error) return checked;
+  // ─── Anti-detection: inline helpers (self-contained for toString serialization) ──
+  const _nc = (el) => {
+    let rect; try { rect = el.getBoundingClientRect(); } catch { el.click(); return; }
+    if (!rect || rect.width <= 0 || rect.height <= 0) { el.click(); return; }
+    const x = rect.x + rect.width / 2 + (Math.random() - 0.5) * 4;
+    const y = rect.y + rect.height / 2 + (Math.random() - 0.5) * 4;
+    const common = { bubbles: true, cancelable: true, view: typeof window !== 'undefined' ? window : null,
+      clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 0 };
+    try {
+      el.dispatchEvent(new MouseEvent('mousedown', {...common, buttons: 1}));
+      el.dispatchEvent(new MouseEvent('mouseup', common));
+      el.dispatchEvent(new MouseEvent('click', common));
+    } catch { el.click(); }
+  };
+  const _randRange = (lo, hi) => lo + Math.random() * (hi - lo);
+  const _naturalScroll = (scroller, distance) => {
+    const steps = Math.max(4, Math.min(8, Math.round(Math.abs(distance) / 120)));
+    let remaining = distance;
+    for (let i = 0; i < steps; i++) {
+      const isLast = i === steps - 1;
+      const fraction = isLast ? remaining : remaining * _randRange(0.15, 0.35);
+      scroller.scrollBy({top: fraction, behavior: 'instant'});
+      remaining -= fraction;
+    }
+  };
+  // ─── End inline helpers ──────────────────────────────────────────────────
   const visible = e => !!e.getClientRects().length;
   if (opts.sort === 'users') {
     const tabs = [...document.querySelectorAll('.channel,[class*="channel"],[role="tab"],div,span,button,a')]
       .filter(e=>visible(e) && e.innerText?.trim()==='用户');
     const leaf = tabs.find(e=>!tabs.some(c=>c!==e && e.contains(c)));
     if (!leaf) return {error:'SORT_CONTROL_UNAVAILABLE'};
-    leaf.click();
+    // [LEGACY-CLICK] leaf.click();
+    _nc(leaf);
     return {action:'user_tab_clicked',sort:'users'};
   }
   if (opts.sort || opts.noteType || opts.timeWindow) {
@@ -1348,7 +1502,8 @@ export function advanceDom(opts) {
       const filters = [...document.querySelectorAll('span,div,button')].filter(e=>visible(e) && /^(?:筛选|已筛选)$/.test(e.innerText?.trim() || ''));
       const leaf = filters.find(e=>!filters.some(c=>c!==e && e.contains(c)));
       if (!leaf) return {error:'SORT_CONTROL_UNAVAILABLE'};
-      leaf.click();return {action:'filter_opened'};
+      // [LEGACY-CLICK] leaf.click();return {action:'filter_opened'};
+      _nc(leaf);return {action:'filter_opened'};
     }
     if (!targetLabel) return {error:'SORT_CONTROL_UNAVAILABLE'};
     const choices = [...panel.querySelectorAll('span,div,button')].filter(e=>visible(e) && e.innerText?.trim()===targetLabel);
@@ -1358,19 +1513,24 @@ export function advanceDom(opts) {
       .some(e=>visible(e) && e.innerText?.trim()===targetLabel);
     if(isSort) {
       if(selected)return {action:'sort_already_selected',sort:opts.sort};
-      leaf.click();return {action:'sort_clicked',sort:opts.sort};
+      // [LEGACY-CLICK] leaf.click();return {action:'sort_clicked',sort:opts.sort};
+      _nc(leaf);return {action:'sort_clicked',sort:opts.sort};
     }
     const filterKey = opts.noteType ? 'noteType' : 'timeWindow';
     const filterValue = opts.noteType || opts.timeWindow;
     if(selected)return {action:'filter_already_selected',filter:filterKey,value:filterValue,label:targetLabel};
-    leaf.click();return {action:'filter_clicked',filter:filterKey,value:filterValue,label:targetLabel};
+    // [LEGACY-CLICK] leaf.click();return {action:'filter_clicked',filter:filterKey,value:filterValue,label:targetLabel};
+    _nc(leaf);return {action:'filter_clicked',filter:filterKey,value:filterValue,label:targetLabel};
   }
   if (opts.stage==='search') {
     const panel=[...document.querySelectorAll('.filter-panel')].find(visible);
     if(panel){
       const controls=[...panel.querySelectorAll('span,div,button')].filter(e=>visible(e) && e.innerText?.trim()==='收起');
       const close=controls.find(e=>!controls.some(c=>c!==e && e.contains(c)));
-      if(close){close.click();return {action:'filter_closed'};}
+      if(close){
+        // [LEGACY-CLICK] close.click();return {action:'filter_closed'};
+        _nc(close);return {action:'filter_closed'};
+      }
     }
   }
   if(opts.dismissFilters)return {action:'filter_already_closed'};
@@ -1386,18 +1546,37 @@ export function advanceDom(opts) {
     if(link && typeof link.scrollIntoView==='function'){link.scrollIntoView({block:'end',behavior:'instant'});anchorRestored=true;}
   }
   if(!anchorRestored && Number.isFinite(opts.resumeTop) && opts.resumeTop>=0)
+    // [LEGACY-SCROLL] Resume position: keep instant (exact offset matters).
     scroller.scrollTo({top:opts.resumeTop,behavior:'instant'});
-  else if(!anchorRestored)scroller.scrollBy({top:Math.max(500,scroller.clientHeight*.8),behavior:'instant'});
+  else if(!anchorRestored) {
+    // [LEGACY-SCROLL] scroller.scrollBy({top:Math.max(500,scroller.clientHeight*.8),behavior:'instant'});
+    // Natural scroll: vary distance and use multi-step movement.
+    const baseDistance = Math.max(500, scroller.clientHeight * _randRange(0.65, 0.90));
+    _naturalScroll(scroller, baseDistance);
+  }
   if(opts.stage==='search' && opts.allowUnsettledPage1===true && !anchorRestored) {
     const maxTop=Math.max(0,(scroller.scrollHeight||0)-(scroller.clientHeight||0));
     if(maxTop>scroller.scrollTop && typeof scroller.scrollTo==='function')
       scroller.scrollTo({top:maxTop,behavior:'instant'});
-    const targets=[typeof window!=='undefined'?window:null,document,document.scrollingElement,document.body,scroller,
-      ...document.querySelectorAll('.search-layout,.search-layout__main,.feeds-page,.feeds-container')];
-    for(const t of targets) {
-      if(t && typeof t.dispatchEvent==='function' && typeof Event==='function') {
-        try { t.dispatchEvent(new Event('scroll',{bubbles:true})); } catch {}
-      }
+    // [LEGACY-SCROLL-HACK] The original code dispatched synthetic scroll events
+    // to multiple containers to force lazy-loading in background tabs. This is
+    // a strong automation fingerprint. Replaced with a single natural scroll
+    // event on the actual scroller only. If lazy-loading doesn't trigger,
+    // the existing BACKGROUND_LAYOUT_UNSETTLED guard will catch it.
+    //
+    // Original code (preserved for reference):
+    // const targets=[typeof window!=='undefined'?window:null,document,document.scrollingElement,document.body,scroller,
+    //   ...document.querySelectorAll('.search-layout,.search-layout__main,.feeds-page,.feeds-container')];
+    // for(const t of targets) {
+    //   if(t && typeof t.dispatchEvent==='function' && typeof Event==='function') {
+    //     try { t.dispatchEvent(new Event('scroll',{bubbles:true})); } catch {}
+    //   }
+    // }
+    //
+    // Minimal replacement: only dispatch on the real scroller (which the user
+    // would actually be scrolling) to satisfy virtualized list observers.
+    if(scroller && typeof scroller.dispatchEvent==='function' && typeof Event==='function') {
+      try { scroller.dispatchEvent(new Event('scroll',{bubbles:true})); } catch {}
     }
     return {action:'background_scroll_event',before,after:scroller.scrollTop,anchorRestored};
   }
@@ -1463,6 +1642,21 @@ export function carouselDom(opts) {
 // Guarded, tab-scoped public comment / reply helper. Never touches foreign tabs,
 // direct messages, follows, or retries a submit click once dispatched.
 export async function publicReplyDom(opts) {
+  // ─── Anti-detection: inline natural click (self-contained for toString serialization) ──
+  const _nc = (el) => {
+    let rect; try { rect = el.getBoundingClientRect(); } catch { el.click(); return; }
+    if (!rect || rect.width <= 0 || rect.height <= 0) { el.click(); return; }
+    const x = rect.x + rect.width / 2 + (Math.random() - 0.5) * 4;
+    const y = rect.y + rect.height / 2 + (Math.random() - 0.5) * 4;
+    const common = { bubbles: true, cancelable: true, view: typeof window !== 'undefined' ? window : null,
+      clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 0 };
+    try {
+      el.dispatchEvent(new MouseEvent('mousedown', {...common, buttons: 1}));
+      el.dispatchEvent(new MouseEvent('mouseup', common));
+      el.dispatchEvent(new MouseEvent('click', common));
+    } catch { el.click(); }
+  };
+  // ─── End inline natural click ─────────────────────────────────────────────
   const action = opts.action || 'public_reply_prepare';
   if (!['public_reply_prepare', 'public_reply_submit'].includes(action))
     return {error: 'PUBLIC_REPLY_ACTION_NOT_ALLOWED'};
@@ -1754,10 +1948,12 @@ export async function publicReplyDom(opts) {
   // 1. Open/focus composer bound to exact destination and wait for active state.
   if (destination === 'reply_to_comment') {
     try { replyControl.scrollIntoView?.({block: 'center', inline: 'nearest', behavior: 'instant'}); } catch {}
-    replyControl.click();
+    // [LEGACY-CLICK] replyControl.click();
+    _nc(replyControl);
   } else if ((!composerNow || !isComposerActive(composerNow)) && triggerNow) {
     try { triggerNow.scrollIntoView?.({block: 'center', inline: 'nearest', behavior: 'instant'}); } catch {}
-    triggerNow.click();
+    // [LEGACY-CLICK] triggerNow.click();
+    _nc(triggerNow);
   }
 
   const expectedName = String(opts.recipientName || targetRow?.authorName || '').trim();
@@ -1852,7 +2048,8 @@ export async function publicReplyDom(opts) {
 
   // 4. Exactly ONE click. No retry on any outcome.
   const clickedAt = new Date().toISOString();
-  submitInfo.element.click();
+  // [LEGACY-CLICK] submitInfo.element.click();
+  _nc(submitInfo.element);
 
   let accessWarning = '';
   let toasts = [];

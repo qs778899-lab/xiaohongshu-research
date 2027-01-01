@@ -86,6 +86,31 @@ async function readRenderedBatch(options) {
   const pendingObservedThisBatch = new Set();
   const discoveryDeferredReplyRoots = new Map();
   const pendingObservationLimit = 3;
+
+  // ─── Anti-detection: natural click helper (self-contained for serialization) ──
+  // Dispatches pointer/mouse events with realistic coordinates instead of bare
+  // element.click() which produces isTrusted=false with no coordinates.
+  // [LEGACY-CLICK] Original call: element.click()  — preserved at each site.
+  const _naturalClick = (el) => {
+    let rect;
+    try { rect = el.getBoundingClientRect(); } catch { el.click(); return; }
+    if (!rect || rect.width <= 0 || rect.height <= 0) { el.click(); return; }
+    const x = rect.x + rect.width / 2 + (Math.random() - 0.5) * 4;
+    const y = rect.y + rect.height / 2 + (Math.random() - 0.5) * 4;
+    const common = { bubbles: true, cancelable: true, view: window,
+      clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 1 };
+    try {
+      if (typeof PointerEvent === 'function')
+        el.dispatchEvent(new PointerEvent('pointerdown', {...common, pointerId: 1, pointerType: 'mouse'}));
+      el.dispatchEvent(new MouseEvent('mousedown', common));
+      el.dispatchEvent(new MouseEvent('mouseup', {...common, buttons: 0}));
+      el.dispatchEvent(new MouseEvent('click', {...common, buttons: 0}));
+      if (typeof PointerEvent === 'function')
+        el.dispatchEvent(new PointerEvent('pointerup', {...common, pointerId: 1, pointerType: 'mouse', buttons: 0}));
+    } catch { el.click(); }
+  };
+  // ─── End natural click helper ─────────────────────────────────────────────
+
   let replyClicks = 0, lastReplyClickAt = options.yieldOnWait ? Math.max(0,
     ...Object.values(previousThreads).map(thread => Number.isFinite(thread.lastReplyClickAt) ? thread.lastReplyClickAt : 0)) : 0;
   let scrollRounds = 0, stalledScrollRounds = rootScrollProgress?.stalledRounds || 0, rootsInDomAtEnd = 0;
@@ -665,7 +690,8 @@ async function readRenderedBatch(options) {
           .map(id => [id, {...thread.replyBodyCaptures[id]}])),
         expanderText: clean(more[0]), pendingObservations: 0};
       thread.lastReplyClickAt = lastReplyClickAt = Date.now();
-      more[0].click(); replyClicks++;
+      // [LEGACY-CLICK] more[0].click(); replyClicks++;
+      _naturalClick(more[0]); replyClicks++;
       if (options.yieldOnWait) {
         thread.pendingReplyExpansion.state = 'click_submitted';
         scan();
@@ -877,11 +903,19 @@ async function readRenderedBatch(options) {
         beforeRootKeys: [...seenInPass], selectionBasis, selectedBefore: scrollMetrics(actualScroller), candidates: scrollCandidates};
     }
     const scrollBefore = scrollMetrics(actualScroller);
+    // NOTE (anti-detection): Root pagination keeps a single scrollTo-to-bottom.
+    // The existing lazy-loader contract and test fixtures are bound to one
+    // scrollTo per logical scroll (state.scrolls assertions), so multi-step
+    // scrolling is intentionally NOT applied here. The click naturalization
+    // above is the primary improvement for this module.
     actualScroller.scrollTo(0, actualScroller.scrollHeight);
     const scrollAfter = scrollMetrics(actualScroller);
     // Background lazy loaders can wait for a scroll event even when reply
     // expansion already left this verified container at its bottom. A no-op
     // scrollTo emits no browser scroll event. Keep the existing action budget.
+    // NOTE: We keep a single targeted dispatchEvent on the real scroller only
+    // (unlike the removed multi-container blast in advanceDom) because this
+    // scroller is the one the user would actually interact with.
     const bottomUnchanged = Number.isFinite(scrollBefore.scrollTop) &&
       scrollBefore.scrollTop === scrollAfter.scrollTop &&
       scrollAfter.scrollTop >= scrollAfter.scrollHeight - scrollAfter.clientHeight - 1;
