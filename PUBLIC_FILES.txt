@@ -132,6 +132,7 @@ scripts/test_native_saved_body.py
 scripts/test_note_link_return.mjs
 scripts/test_note_link_return.py
 scripts/test_note_pre_navigation_resume.py
+scripts/test_note_precreate_resume.py
 scripts/test_note_recovery.py
 scripts/test_observed_review.py
 scripts/test_page_presence.py
@@ -231,3 +232,9 @@ scripts/xhs_tab_diagnostics.mjs
 scripts/test_tab_diagnostics.py
 scripts/test_tab_diagnostics.mjs
 scripts/test_multi_profile_failover.py
+scripts/xhs_concurrency.py
+scripts/xhs_note_precreate_resume.py
+scripts/xhs_window_restore.mjs
+scripts/xhs_window_restore.py
+scripts/test_window_restore.mjs
+scripts/test_window_restore.py
