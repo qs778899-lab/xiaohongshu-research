@@ -25,6 +25,9 @@ class RecoveryTests(unittest.TestCase):
         self.patcher = patch.object(r.tempfile, "gettempdir", return_value=str(self.root))
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
+        self.cfg_patcher = patch("xhs_account_state.configured_root", return_value=None)
+        self.cfg_patcher.start()
+        self.addCleanup(self.cfg_patcher.stop)
         self.project = self.root / "project"
         self.run = self.project / "session-old"
         self.run.mkdir(parents=True)

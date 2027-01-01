@@ -288,6 +288,9 @@ class GeminiBridgeCompatTests(unittest.TestCase):
 
     def test_bind_supports_explicit_verified_extension_version_1_0_27(self):
         class BindDriver:
+            def close(self):
+                pass
+
             def call(self, action, binding=None, role=None, **fields):
                 if action == 'doctor':
                     return {'version': '2.0.2'}
