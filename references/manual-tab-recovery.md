@@ -162,3 +162,16 @@ xhs_project_tab.py --project P --parent-project SOURCE --binding CURRENT_PARENT 
 原用户标签失联或前台窗口不属于研究页，不等于需要用户新开标签。已有持续开页授权、有效的非派生 manual 网页凭据且 STOP 未变时，优先运行 `xhs_continue_background.py --project P --parent ORIGINAL --binding CHILD --intent STABLE_INTENT --authorization "实际已有授权"`。它组合已有 `fork-binding` 和 `text-mode background`：在原配置创建并核验独立研究标签，不读取、选择、导航或前置父用户标签，不请求 Chrome 应用或窗口焦点。
 
 固定 intent；原有消费记录、未知创建结果及失败接续边界不变。新标签仍须实际读取正常研究正文；首页准备成功不代表评论、媒体或查询完成。派生绑定再次丢失时用原 `recover`／精确角色恢复流程，不递归派生。凭据过期、新 STOP 或验证码不能用此入口绕过，再按相应恢复流程处理。文字采集不依赖窗口前置；截图及视频的可见性缺口独立保留。
+
+## 自主后台引导恢复（无需前置用户标签）
+
+当原配置（`context_id`）在线且扩展版本已支持，但用户窗口未打开或未前置小红书页面（报 `MANUAL_UNIQUE_ACTIVE_TAB_REQUIRED`），只要原账号仅存在可恢复的网页版停止记录且当前窗口无未关闭的验证码/登录标签页，可使用 `xhs_auto_tab_bootstrap.py` 建立自有后台双标签（`search` + `detail`）完成同账号恢复验证：
+
+```text
+xhs_auto_tab_bootstrap.py bootstrap --project P --parent PARENT --intent INTENT --authorization "实际授权"
+xhs_auto_tab_bootstrap.py probe-search --bootstrap BOOTSTRAP_JSON --task SEARCH_TASK_ID
+xhs_auto_tab_bootstrap.py probe-note --search-probe SEARCH_PROBE_JSON --url OBSERVED_CARD_URL
+xhs_auto_tab_bootstrap.py attest --probe NOTE_PROBE_JSON --review REVIEW_JSON --binding NEW_BINDING
+```
+
+保留全部安全守卫：先做只读 `tabs.query` 拒绝在存在验证码/登录标签页时新建页（`ACTIVE_VERIFICATION_TAB_PRESENT`）；按停止集合哈希与意图写入单次不可重放消费记录（`AUTO_BOOTSTRAP_ALREADY_ATTEMPTED`）；核对首页 `/explore` 与同一账号 UID；必须完成真实搜索、正常笔记捕获与含原文引用的逐条审读签发才激活 `ready` 与后台文字模式；不修改或清除 `STOP.json`，遇新停止记录或篡改立即失效。

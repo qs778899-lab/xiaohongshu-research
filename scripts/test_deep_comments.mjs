@@ -797,6 +797,38 @@ function noParentScrollFixture(options={}) {
   return {...f,side,html};
 }
 {
+  const f=rootPagingFixture();f.container.scrollTop=600;f.state.events=0;
+  f.context.Event=class {constructor(type,options){this.type=type;this.bubbles=options.bubbles;}};
+  f.container.dispatchEvent=event=>{
+    assert.equal(event.type,'scroll');assert.equal(event.bubbles,true);
+    f.state.events++;f.state.visible=2;f.state.end=true;
+  };
+  const first=await bridgeRead(f);f.state.now+=1000;
+  const second=await bridgeRead(f,savedProgress(first));
+  assert.equal(f.state.events,1,'An unchanged bottom can notify the verified lazy loader once');
+  assert.ok(second.results.some(row=>row.commentId===f.ids[1]),'Progress requires a newly rendered root');
+  assert.equal(second.deepCoverage.rootPaginationState,'complete');
+}
+{
+  const f=rootPagingFixture();f.state.events=0;
+  f.context.Event=class {};
+  f.container.dispatchEvent=()=>{f.state.events++;};
+  await bridgeRead(f);
+  assert.equal(f.state.events,0,'A real position change keeps the native scroll event');
+}
+{
+  const f=rootPagingFixture();f.container.scrollTop=600;f.state.events=0;
+  f.context.Event=class {};
+  f.container.dispatchEvent=()=>{f.state.events++;};
+  let progress={},result;
+  for(let pass=0;pass<5;pass++) {
+    result=await bridgeRead(f,progress);progress=savedProgress(result);f.state.now+=1000;
+  }
+  assert.equal(f.state.events,3,'Event notifications do not reset the three-attempt stall boundary');
+  assert.equal(result.deepCoverage.rootPaginationState,'stalled');
+  assert.equal(result.deepCoverage.explicitEnd,false,'A dispatched event is not END evidence');
+}
+{
   const f=noParentScrollFixture(),r=await bridgeRead(f);
   assert.equal(f.state.sideScrolls,1);assert.equal(f.state.documentScrolls,0);
   assert.equal(r.deepCoverage.rootScrollProgress.pendingIntent.selectionBasis,'active_note_scroller');
